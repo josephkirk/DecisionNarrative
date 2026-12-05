@@ -281,7 +281,7 @@ fn rebuild(row: &Row) -> Result<CachedRun, RunApiError> {
         RunKernel::start_preserving_stall(&content, row.start.start.clone(), row.seed)
             .map_err(kernel_error)?;
     for (index, op) in row.actions.iter().enumerate() {
-        kernel.apply_operation(&content, op.clone()).map_err(|e| {
+        kernel.replay_operation(&content, op.clone()).map_err(|e| {
             RunApiError::invalid(format!(
                 "stored operation {} cannot be replayed: {}",
                 index + 1,
@@ -583,6 +583,12 @@ impl StudioService {
             }
             let current = current_revision(store)?;
             let c = runs.ensure(&row)?;
+            if let Some(recorded) = c.kernel.recorded_receipt(&op) {
+                let receipt = recorded.map_err(rejection)?;
+                let mut result = envelope(&row, c, participant, current);
+                result["receipt"] = json!(receipt);
+                return Ok(result);
+            }
             if row.project_revision != current {
                 return Err(RunApiError::conflict("run is stale; reload required"));
             }
@@ -590,11 +596,6 @@ impl StudioService {
                 .kernel
                 .apply_operation(&c.content, op.clone())
                 .map_err(rejection)?;
-            if receipt.duplicate {
-                let mut result = envelope(&row, c, participant, current);
-                result["receipt"] = json!(receipt);
-                return Ok(result);
-            }
             c.stalled = c.kernel.stalled();
             let base = Base::of(&row);
             row.actions.push(op.clone());
@@ -685,8 +686,12 @@ impl StudioService {
             let mut kept = 0usize;
             let mut diverged = None;
             for op in &row.actions {
-                if kernel.apply_operation(&content, op.clone()).is_err() {
-                    diverged = Some((replayed + 1) as u32);
+                let step = match op {
+                    RunOperation::Action { .. } => kernel.current_step() + 1,
+                    RunOperation::Rewind { request, .. } => request.to_step,
+                };
+                if kernel.replay_operation(&content, op.clone()).is_err() {
+                    diverged = Some(step);
                     break;
                 }
                 stalled = kernel.stalled();

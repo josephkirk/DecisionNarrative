@@ -1395,3 +1395,109 @@ async fn rejections_and_rebuilds_do_not_wait_for_the_write_lock() {
     .await;
     assert_eq!(status, StatusCode::OK, "{result}");
 }
+#[tokio::test]
+async fn reload_replays_rewinds_whose_recorded_revision_changed() {
+    let (path, story) = fixture();
+    let store = storylet_engine_service::store::Store::open(&path).unwrap();
+    for (id, controller) in [("mara", "human"), ("rosa", "rule")] {
+        let value = json!({"id":id,"name":id,"traits":[{"id":"character","template_id":"system.character","values":{}},{"template_id":"system.participant","values":{"controller":controller,"seat":0,"start_location":"harbor"}},{"template_id":"system.character_settings","values":{"home_location":"harbor","current_location":"harbor"}}]});
+        store
+            .save_content("entities", id, &value.to_string(), 1, None)
+            .unwrap();
+    }
+    let mut gossip = story;
+    gossip["id"] = json!("gossip");
+    gossip["title"] = json!("Gossip");
+    gossip["played_by"] = json!(["mara"]);
+    gossip["graph"]["nodes"] = json!([
+        {"id":"start","title":"Start","type":"start","text":"Start","x":0,"y":0,"width":100,"height":80},
+        {"id":"end","title":"End","type":"end","is_terminal":true,"x":100,"y":0,"width":100,"height":80}
+    ]);
+    gossip["graph"]["edges"] = json!([
+        {"id":"finish","from_node":"start","from_port":"output","to_node":"end","to_port":"input"}
+    ]);
+    store
+        .save_content("storylets", "gossip", &gossip.to_string(), 1, None)
+        .unwrap();
+    drop(store);
+    let app = build_router(StudioService::open(&path, ".").unwrap(), None);
+    let (id, start) = started(&app, &path).await;
+    let (status, acted) = req(&app, "POST", &format!("/api/v4/runs/{id}/act"), Some(json!({"participant":0,"action":start["view"]["scene"]["choices"][0]["action"],"expectedRevision":0,"idempotencyKey":"a"}))).await;
+    assert_eq!(status, StatusCode::OK, "{acted}");
+    assert_eq!(acted["revision"], 1, "{acted}");
+    let (status, rewound) = req(
+        &app,
+        "POST",
+        &format!("/api/v4/runs/{id}/rewind"),
+        Some(json!({"toStep":0,"expectedRevision":1,"idempotencyKey":"r"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{rewound}");
+    gossip["played_by"] = json!(["rosa"]);
+    let store = storylet_engine_service::store::Store::open(&path).unwrap();
+    store
+        .save_content("storylets", "gossip", &gossip.to_string(), 2, None)
+        .unwrap();
+    drop(store);
+    let uri = format!("/api/v4/runs/{id}");
+    let (status, reload) = req(
+        &app,
+        "POST",
+        &format!("{uri}/reload"),
+        Some(json!({"expectedRevision":2})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reload}");
+    assert_eq!(reload["divergedAt"], Value::Null, "{reload}");
+    assert_eq!(reload["replayed"], 1);
+    assert_eq!(reload["view"]["currentStep"], 0, "{reload}");
+    assert_eq!(reload["revision"], 3, "{reload}");
+    drop(app);
+    let app = build_router(StudioService::open(&path, ".").unwrap(), None);
+    let (status, restarted) = req(&app, "GET", &uri, None).await;
+    assert_eq!(status, StatusCode::OK, "{restarted}");
+    assert_eq!(restarted["view"], reload["view"]);
+    assert_eq!(restarted["revision"], reload["revision"]);
+}
+
+#[tokio::test]
+async fn retried_rewind_after_content_change_returns_its_receipt() {
+    let (path, _) = fixture();
+    let app = build_router(StudioService::open(&path, ".").unwrap(), None);
+    let (id, start) = started(&app, &path).await;
+    let act_body = json!({"participant":0,"action":start["view"]["scene"]["choices"][0]["action"],"expectedRevision":0,"idempotencyKey":"a"});
+    let (status, acted) = req(
+        &app,
+        "POST",
+        &format!("/api/v4/runs/{id}/act"),
+        Some(act_body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{acted}");
+    let rewind_body = json!({"toStep":0,"expectedRevision":1,"idempotencyKey":"k"});
+    let rewind = format!("/api/v4/runs/{id}/rewind");
+    let (status, rewound) = req(&app, "POST", &rewind, Some(rewind_body.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{rewound}");
+    touch_project(&path);
+    let (status, retry) = req(&app, "POST", &rewind, Some(rewind_body)).await;
+    assert_eq!(status, StatusCode::OK, "{retry}");
+    assert_eq!(retry["stale"], true);
+    assert_eq!(retry["receipt"]["duplicate"], true);
+    for field in ["eventId", "revision", "step"] {
+        assert_eq!(retry["receipt"][field], rewound["receipt"][field]);
+    }
+    let (status, conflict) = req(
+        &app,
+        "POST",
+        &rewind,
+        Some(json!({"toStep":1,"expectedRevision":1,"idempotencyKey":"k"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+    assert!(
+        conflict["error"]
+            .as_str()
+            .unwrap()
+            .contains("idempotency key reused")
+    );
+}

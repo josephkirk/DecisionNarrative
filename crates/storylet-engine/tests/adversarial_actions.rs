@@ -279,3 +279,31 @@ fn rewind_can_return_forward_before_forking() {
                 .unwrap()
     );
 }
+
+#[test]
+fn replay_operation_ignores_recorded_revisions_that_apply_operation_enforces() {
+    let (mut content, mut run) = support::actions::start();
+    content.clock = None;
+    let act = storylet_engine::RunOperation::Action {
+        authority: Authority::Human { seat: 0 },
+        proposal: support::actions::proposal(&run, 0, RunAction::Wait, "act"),
+    };
+    let rewind = storylet_engine::RunOperation::Rewind {
+        authority: Authority::Architect,
+        request: storylet_engine::RewindRequest {
+            to_step: 0,
+            expected_revision: 99,
+            idempotency_key: "rewind".into(),
+        },
+    };
+    let mut strict = run.clone();
+    strict.apply_operation(&content, act.clone()).unwrap();
+    let rejected = strict
+        .apply_operation(&content, rewind.clone())
+        .unwrap_err();
+    assert!(rejected.reason.contains("stale revision"));
+    run.replay_operation(&content, act.clone()).unwrap();
+    run.replay_operation(&content, rewind.clone()).unwrap();
+    assert_eq!(run.current_step(), 0);
+    assert_eq!(run.operations(), [act, rewind]);
+}

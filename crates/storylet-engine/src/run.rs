@@ -448,6 +448,30 @@ impl RunKernel {
     pub fn revision(&self) -> u64 {
         self.revision
     }
+    pub fn current_step(&self) -> u32 {
+        self.current_step
+    }
+    pub fn recorded_receipt(
+        &self,
+        operation: &crate::actions::RunOperation,
+    ) -> Option<Result<crate::actions::ActionReceipt, crate::actions::ActionRejection>> {
+        let key = match operation {
+            crate::actions::RunOperation::Action { proposal, .. } => &proposal.idempotency_key,
+            crate::actions::RunOperation::Rewind { request, .. } => &request.idempotency_key,
+        };
+        let (body, receipt) = self.idempotency.get(key)?;
+        Some(
+            if *body == serde_json::to_string(operation).unwrap_or_default() {
+                let mut receipt = receipt.clone();
+                receipt.duplicate = true;
+                Ok(receipt)
+            } else {
+                Err(crate::actions::ActionRejection {
+                    reason: "idempotency key reused with different body".into(),
+                })
+            },
+        )
+    }
     pub fn world(&self) -> &WorldStateTable {
         &self.world
     }
@@ -1016,6 +1040,15 @@ impl RunKernel {
         authority: crate::actions::Authority,
         proposal: crate::actions::ActionProposal,
     ) -> Result<crate::actions::ActionReceipt, crate::actions::ActionRejection> {
+        self.propose_checked(content, authority, proposal, true)
+    }
+    fn propose_checked(
+        &mut self,
+        content: &RunContent,
+        authority: crate::actions::Authority,
+        proposal: crate::actions::ActionProposal,
+        enforce_revision: bool,
+    ) -> Result<crate::actions::ActionReceipt, crate::actions::ActionRejection> {
         use crate::chrono_participants::Controller;
         let reject = |reason: &str| crate::actions::ActionRejection {
             reason: reason.into(),
@@ -1040,17 +1073,11 @@ impl RunKernel {
             authority,
             proposal: proposal.clone(),
         };
-        let body = serde_json::to_string(&operation).unwrap_or_default();
-        if let Some((old, receipt)) = self.idempotency.get(&proposal.idempotency_key) {
-            return if *old == body {
-                let mut r = receipt.clone();
-                r.duplicate = true;
-                Ok(r)
-            } else {
-                Err(reject("idempotency key reused with different body"))
-            };
+        if let Some(recorded) = self.recorded_receipt(&operation) {
+            return recorded;
         }
-        if proposal.expected_revision != self.revision {
+        let body = serde_json::to_string(&operation).unwrap_or_default();
+        if enforce_revision && proposal.expected_revision != self.revision {
             return Err(reject("stale revision"));
         }
         if !self
@@ -1909,9 +1936,24 @@ impl RunKernel {
             crate::actions::RunOperation::Action {
                 authority,
                 proposal,
-            } => self.propose(content, authority, proposal),
+            } => self.propose_checked(content, authority, proposal, true),
             crate::actions::RunOperation::Rewind { authority, request } => {
-                self.rewind(authority, request)
+                self.rewind_checked(authority, request, true)
+            }
+        }
+    }
+    pub fn replay_operation(
+        &mut self,
+        content: &RunContent,
+        operation: crate::actions::RunOperation,
+    ) -> Result<crate::actions::ActionReceipt, crate::actions::ActionRejection> {
+        match operation {
+            crate::actions::RunOperation::Action {
+                authority,
+                proposal,
+            } => self.propose_checked(content, authority, proposal, false),
+            crate::actions::RunOperation::Rewind { authority, request } => {
+                self.rewind_checked(authority, request, false)
             }
         }
     }
@@ -1922,6 +1964,14 @@ impl RunKernel {
         &mut self,
         authority: crate::actions::Authority,
         request: crate::actions::RewindRequest,
+    ) -> Result<crate::actions::ActionReceipt, crate::actions::ActionRejection> {
+        self.rewind_checked(authority, request, true)
+    }
+    fn rewind_checked(
+        &mut self,
+        authority: crate::actions::Authority,
+        request: crate::actions::RewindRequest,
+        enforce_revision: bool,
     ) -> Result<crate::actions::ActionReceipt, crate::actions::ActionRejection> {
         use crate::actions::{ActionReceipt, ActionRejection, Authority, RunOperation};
         let reject = |reason: &str| ActionRejection {
@@ -1934,20 +1984,14 @@ impl RunKernel {
             authority,
             request: request.clone(),
         };
-        let body = serde_json::to_string(&operation).unwrap_or_default();
-        if let Some((old, receipt)) = self.idempotency.get(&request.idempotency_key) {
-            return if *old == body {
-                let mut receipt = receipt.clone();
-                receipt.duplicate = true;
-                Ok(receipt)
-            } else {
-                Err(reject("idempotency key reused with different body"))
-            };
+        if let Some(recorded) = self.recorded_receipt(&operation) {
+            return recorded;
         }
+        let body = serde_json::to_string(&operation).unwrap_or_default();
         if request.idempotency_key.trim().is_empty() {
             return Err(reject("idempotency key is empty"));
         }
-        if request.expected_revision != self.revision {
+        if enforce_revision && request.expected_revision != self.revision {
             return Err(reject("stale revision"));
         }
         let revision = self
