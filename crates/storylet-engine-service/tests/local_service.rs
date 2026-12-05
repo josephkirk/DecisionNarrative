@@ -1079,6 +1079,34 @@ fn previous_schema_database_is_rejected() {
     std::fs::remove_file(path).unwrap();
 }
 
+#[test]
+fn database_with_the_old_runs_layout_names_the_outdated_schema() {
+    let path = std::env::temp_dir().join(format!(
+        "decisionnarrative-v8-runs-{}.db",
+        uuid::Uuid::new_v4()
+    ));
+    drop(StudioService::open(&path, ".").unwrap());
+    let connection = Connection::open(&path).unwrap();
+    connection
+        .execute_batch(
+            "UPDATE store_metadata SET value = '8' WHERE key = 'schema_version';
+             DROP TABLE runs;
+             CREATE TABLE runs (id TEXT PRIMARY KEY, project_revision INTEGER NOT NULL, seed INTEGER NOT NULL, start_json TEXT NOT NULL, actions_json TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+             CREATE TABLE run_idempotency (run_id TEXT NOT NULL, key TEXT NOT NULL, body TEXT NOT NULL, response TEXT NOT NULL, PRIMARY KEY(run_id, key));",
+        )
+        .unwrap();
+    drop(connection);
+    let error = StudioService::open(&path, ".").err().unwrap();
+    assert!(error.contains("outdated v8 runs schema"), "{error}");
+    assert!(error.contains("STORYLET_STUDIO_DB_PATH"), "{error}");
+    let error = storylet_engine_service::store::Store::open(&path)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(error.contains("outdated v8 runs schema"), "{error}");
+    std::fs::remove_file(path).unwrap();
+}
+
 #[tokio::test]
 async fn any_entity_can_be_a_template_with_validated_template_links() {
     let service = StudioService::from_connection(Connection::open_in_memory().unwrap()).unwrap();

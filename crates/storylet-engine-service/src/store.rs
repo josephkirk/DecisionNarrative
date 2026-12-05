@@ -20,6 +20,17 @@ pub struct Store {
     pub conn: Connection,
 }
 
+pub const SCHEMA_VERSION: &str = "9";
+
+fn incompatible(reason: &str) -> rusqlite::Error {
+    rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN),
+        Some(format!(
+            "{reason}; this service requires storylet studio schema {SCHEMA_VERSION} and does not migrate older databases. Set STORYLET_STUDIO_DB_PATH to a new database file."
+        )),
+    )
+}
+
 impl Store {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, rusqlite::Error> {
         let conn = Connection::open(path)?;
@@ -46,81 +57,7 @@ impl Store {
             "SELECT count(*) FROM sqlite_master WHERE type IN ('table','index','trigger','view') AND name NOT LIKE 'sqlite_%'",
             [], |row| row.get(0))?;
         if object_count > 0 {
-            let marker: Option<String> = self
-                .conn
-                .query_row(
-                    "SELECT value FROM store_metadata WHERE key = 'schema_version'",
-                    [],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if marker.as_deref() != Some("8") {
-                return Err(rusqlite::Error::InvalidQuery);
-            }
-            for table in [
-                "project_metadata",
-                "content_records",
-                "interaction_context",
-                "store_metadata",
-                "runs",
-            ] {
-                let present: bool = self.conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
-                    [table],
-                    |row| row.get(0),
-                )?;
-                if !present {
-                    return Err(rusqlite::Error::InvalidQuery);
-                }
-            }
-            let columns = self
-                .conn
-                .prepare("PRAGMA table_info(runs)")?
-                .query_map([], |row| {
-                    Ok((row.get::<_, String>(1)?, row.get::<_, bool>(3)?))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            let has_column = |name: &str| {
-                columns
-                    .iter()
-                    .any(|(column, required)| column == name && *required)
-            };
-            let legacy_table: bool = self.conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='run_idempotency')",
-                [], |row| row.get(0),
-            )?;
-            let unique_start_key: bool = self.conn.query_row(
-                "SELECT EXISTS(
-                    SELECT 1 FROM pragma_index_list('runs') AS i
-                    WHERE i.[unique]=1 AND (SELECT count(*) FROM pragma_index_info(i.name))=1
-                    AND EXISTS(SELECT 1 FROM pragma_index_info(i.name) WHERE name='start_key')
-                )",
-                [],
-                |row| row.get(0),
-            )?;
-            if !has_column("start_key")
-                || !has_column("start_request")
-                || legacy_table
-                || !unique_start_key
-            {
-                return Err(rusqlite::Error::InvalidQuery);
-            }
-            let has_legacy_records: bool = self.conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM content_records WHERE
-                    entity IN ('qualities','npc_behaviors'))",
-                [],
-                |row| row.get(0),
-            )?;
-            if has_legacy_records {
-                return Err(rusqlite::Error::InvalidQuery);
-            }
-            let canonical_capabilities: i64 = self.conn.query_row("SELECT count(*) FROM content_records WHERE entity='trait_templates' AND id IN ('system.character','system.location','system.fact')", [], |row| row.get(0))?;
-            let has_world: bool = self.conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM content_records WHERE entity='entities' AND id='world')",
-                [], |row| row.get(0))?;
-            if !has_world || canonical_capabilities != 3 {
-                return Err(rusqlite::Error::InvalidQuery);
-            }
+            self.check_existing_schema()?;
         }
         self.conn.execute_batch(
             "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;
@@ -137,10 +74,10 @@ impl Store {
                  captured_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
                  is_stale INTEGER NOT NULL DEFAULT 0);
              CREATE TABLE IF NOT EXISTS store_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-             CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, start_key TEXT NOT NULL UNIQUE, start_request TEXT NOT NULL, project_revision INTEGER NOT NULL, seed INTEGER NOT NULL, start_json TEXT NOT NULL, actions_json TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);")?;
+             CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, start_key TEXT NOT NULL UNIQUE, start_request TEXT NOT NULL, project_revision INTEGER NOT NULL, revision INTEGER NOT NULL, seed INTEGER NOT NULL, start_json TEXT NOT NULL, actions_json TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);")?;
         self.conn.execute(
-            "INSERT OR IGNORE INTO store_metadata (key, value) VALUES ('schema_version', '8')",
-            [],
+            "INSERT OR IGNORE INTO store_metadata (key, value) VALUES ('schema_version', ?1)",
+            [SCHEMA_VERSION],
         )?;
         let exists: bool = self
             .conn
@@ -163,6 +100,110 @@ impl Store {
         }
         ensure_world_entity(&self.conn)?;
         Ok(())
+    }
+
+    fn check_existing_schema(&self) -> Result<(), rusqlite::Error> {
+        let has_metadata = self.table_exists("store_metadata")?;
+        let marker: Option<String> = if has_metadata {
+            self.conn
+                .query_row(
+                    "SELECT value FROM store_metadata WHERE key = 'schema_version'",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?
+        } else {
+            None
+        };
+        match marker.as_deref() {
+            Some(SCHEMA_VERSION) => {}
+            Some("8") => {
+                return Err(incompatible("database uses the outdated v8 runs schema"));
+            }
+            Some(other) => {
+                return Err(incompatible(&format!(
+                    "database schema version {other} is not supported"
+                )));
+            }
+            None => {
+                return Err(incompatible(
+                    "database has no storylet studio schema version",
+                ));
+            }
+        }
+        for table in [
+            "project_metadata",
+            "content_records",
+            "interaction_context",
+            "store_metadata",
+            "runs",
+        ] {
+            if !self.table_exists(table)? {
+                return Err(incompatible(&format!(
+                    "database schema {SCHEMA_VERSION} is missing the {table} table"
+                )));
+            }
+        }
+        let columns = self
+            .conn
+            .prepare("PRAGMA table_info(runs)")?
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(1)?, row.get::<_, bool>(3)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        for name in ["start_key", "start_request", "revision"] {
+            if !columns
+                .iter()
+                .any(|(column, required)| column == name && *required)
+            {
+                return Err(incompatible(&format!(
+                    "runs table is missing the required {name} column"
+                )));
+            }
+        }
+        let unique_start_key: bool = self.conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM pragma_index_list('runs') AS i
+                WHERE i.[unique]=1 AND (SELECT count(*) FROM pragma_index_info(i.name))=1
+                AND EXISTS(SELECT 1 FROM pragma_index_info(i.name) WHERE name='start_key')
+            )",
+            [],
+            |row| row.get(0),
+        )?;
+        if !unique_start_key || self.table_exists("run_idempotency")? {
+            return Err(incompatible("runs table uses an outdated layout"));
+        }
+        let has_legacy_records: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM content_records WHERE
+                entity IN ('qualities','npc_behaviors'))",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_legacy_records {
+            return Err(incompatible(
+                "database contains legacy quality or NPC behavior records",
+            ));
+        }
+        let canonical_capabilities: i64 = self.conn.query_row("SELECT count(*) FROM content_records WHERE entity='trait_templates' AND id IN ('system.character','system.location','system.fact')", [], |row| row.get(0))?;
+        let has_world: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM content_records WHERE entity='entities' AND id='world')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_world || canonical_capabilities != 3 {
+            return Err(incompatible(
+                "database is missing the World entity or system trait templates",
+            ));
+        }
+        Ok(())
+    }
+
+    fn table_exists(&self, table: &str) -> Result<bool, rusqlite::Error> {
+        self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+            [table],
+            |row| row.get(0),
+        )
     }
 
     pub fn get_project_metadata(&self) -> Result<ProjectMetadata, rusqlite::Error> {

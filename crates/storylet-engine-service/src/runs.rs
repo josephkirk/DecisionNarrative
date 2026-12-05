@@ -42,6 +42,7 @@ struct Row {
     start_key: String,
     start_request: String,
     project_revision: u64,
+    revision: u64,
     seed: u64,
     start: StartConfig,
     actions: Vec<RunOperation>,
@@ -101,18 +102,46 @@ fn encode<T: Serialize + ?Sized>(v: &T) -> Result<String, RunApiError> {
     serde_json::to_string(v).map_err(RunApiError::internal)
 }
 fn load(store: &Store, id: &str) -> Result<Row, RunApiError> {
-    type RawRow = (String, String, String, i64, i64, String, String, i64, i64);
-    let raw: Option<RawRow> = store.conn.query_row(
-        "SELECT id, start_key, start_request, project_revision, seed, start_json,          actions_json, created_at, updated_at FROM runs WHERE id=?1",
-        [id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?,
-                r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)),
-    ).optional().map_err(RunApiError::internal)?;
+    type RawRow = (
+        String,
+        String,
+        String,
+        i64,
+        i64,
+        i64,
+        String,
+        String,
+        i64,
+        i64,
+    );
+    let raw: Option<RawRow> = store
+        .conn
+        .query_row(
+            "SELECT id, start_key, start_request, project_revision, revision, seed, start_json, actions_json, created_at, updated_at FROM runs WHERE id=?1",
+            [id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(RunApiError::internal)?;
     let (
         id,
         start_key,
         start_request,
         project_revision,
+        revision,
         seed,
         start,
         actions,
@@ -124,6 +153,7 @@ fn load(store: &Store, id: &str) -> Result<Row, RunApiError> {
         start_key,
         start_request,
         project_revision: project_revision as u64,
+        revision: revision as u64,
         seed: seed as u64,
         start: serde_json::from_str(&start).map_err(RunApiError::internal)?,
         actions: serde_json::from_str(&actions).map_err(RunApiError::internal)?,
@@ -133,9 +163,10 @@ fn load(store: &Store, id: &str) -> Result<Row, RunApiError> {
 }
 fn save(store: &Store, row: &Row) -> Result<(), RunApiError> {
     store.conn.execute(
-        "INSERT INTO runs(id, start_key, start_request, project_revision, seed, start_json,          actions_json, created_at, updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)          ON CONFLICT(id) DO UPDATE SET project_revision=excluded.project_revision,          start_json=excluded.start_json, actions_json=excluded.actions_json, updated_at=excluded.updated_at",
+        "INSERT INTO runs(id, start_key, start_request, project_revision, revision, seed, start_json, actions_json, created_at, updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) ON CONFLICT(id) DO UPDATE SET project_revision=excluded.project_revision, revision=excluded.revision, start_json=excluded.start_json, actions_json=excluded.actions_json, updated_at=excluded.updated_at",
         params![row.id, row.start_key, row.start_request, row.project_revision as i64,
-            row.seed as i64, encode(&row.start)?, encode(&row.actions)?, row.created_at, row.updated_at],
+            row.revision as i64, row.seed as i64, encode(&row.start)?, encode(&row.actions)?,
+            row.created_at, row.updated_at],
     ).map_err(RunApiError::internal)?;
     Ok(())
 }
@@ -348,6 +379,7 @@ impl StudioService {
             start_key: req.idempotency_key,
             start_request: request,
             project_revision: content.content_revision,
+            revision: kernel.revision(),
             seed,
             start: StartConfig {
                 start: req.start,
@@ -480,6 +512,7 @@ impl StudioService {
             .map_err(rejection)?;
         if !receipt.duplicate {
             row.actions.push(op);
+            row.revision = c.kernel.revision();
             row.updated_at = chrono_now_ms();
             c.stalled = c.kernel.stalled();
             save(store, &row)?;
@@ -583,6 +616,7 @@ impl StudioService {
         }
         row.actions.truncate(kept);
         row.project_revision = content.content_revision;
+        row.revision = kernel.revision();
         row.start.content = content.clone();
         row.updated_at = chrono_now_ms();
         let c = CachedRun {

@@ -42,7 +42,7 @@ Actions and Architect rewinds share the kernel's key space. Both require the cur
 
 Reload and delete take an expected run revision. Reloading a run that already uses the current project content returns the current envelope. Reloading after an edit replays the stored operations and reports where replay diverged, if applicable. Deleting an absent run succeeds, including a retry after a service restart.
 
-This branch changes the unreleased v8 schema in place. A v8 database created with the earlier `run_idempotency` table cannot open with this service. Set `STORYLET_STUDIO_DB_PATH` to a new file to try the branch alongside an existing workspace.
+The store schema is version 9 and adds the run revision column. Version 8 databases, including the ones with the earlier `run_idempotency` table, are rejected with an error that names the outdated runs schema; there is no migration. The default database files are now `data/storylet_studio_v9.db` and `data/storylet_studio_v9_clean.db`. Set `STORYLET_STUDIO_DB_PATH` to a new file to keep using a different path.
 
 ## Build and verification
 
@@ -55,7 +55,7 @@ cargo test --manifest-path crates/storylet-engine/Cargo.toml
 cargo test --manifest-path crates/storylet-engine-service/Cargo.toml
 ```
 
-`bun run play` uses `data/storylet_studio_v8.db` and shares it with the default MCP server. `bun run play:fresh` opens the separate `data/storylet_studio_v8_clean.db` workspace. Earlier schema versions are rejected without migration; use temporary or in-memory databases for isolated checks.
+`bun run play` uses `data/storylet_studio_v9.db` and shares it with the default MCP server. `bun run play:fresh` opens the separate `data/storylet_studio_v9_clean.db` workspace. Earlier schema versions are rejected without migration; use temporary or in-memory databases for isolated checks.
 
 ## Workspace safety
 
