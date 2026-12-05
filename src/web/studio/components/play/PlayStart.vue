@@ -85,6 +85,7 @@ function submit() {
             <span class="play-recent__meta">{{ stepCountText(r.steps) }}</span>
             <span v-if="r.ending" class="badge play-ending-badge">Ending: {{ r.ending.title }}</span>
             <span v-if="r.stale" class="badge play-stale-badge">Content changed</span>
+            <span v-if="r.error" class="badge play-stale-badge" :title="r.error">Cannot replay</span>
           </router-link>
         </li>
       </ul>

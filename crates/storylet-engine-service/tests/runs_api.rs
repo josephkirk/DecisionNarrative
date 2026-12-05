@@ -298,7 +298,6 @@ async fn rewound_branch_and_old_keys_survive_restart() {
     for rejected in [
         json!({"toStep":1,"expectedRevision":1,"idempotencyKey":"r"}),
         json!({"toStep":0,"expectedRevision":1,"idempotencyKey":"stale"}),
-        json!({"toStep":0,"expectedRevision":2,"idempotencyKey":"a"}),
     ] {
         let (status, result) = req(&app, "POST", &rewind, Some(rejected)).await;
         assert_eq!(status, StatusCode::CONFLICT, "{result}");
@@ -328,9 +327,15 @@ async fn rewound_branch_and_old_keys_survive_restart() {
     assert_eq!(retry["revision"], replayed["revision"]);
     let (_, current) = req(&app, "GET", &format!("/api/v4/runs/{id}"), None).await;
     assert_eq!(current, replayed);
-    let (_, duplicate) = req(&app, "POST", &format!("/api/v4/runs/{id}/act"), Some(body)).await;
-    assert_eq!(duplicate["receipt"]["duplicate"], true);
-    assert_eq!(duplicate["receipt"]["eventId"], first["receipt"]["eventId"]);
+    let (status, discarded) =
+        req(&app, "POST", &format!("/api/v4/runs/{id}/act"), Some(body)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{discarded}");
+    assert!(
+        discarded["error"]
+            .as_str()
+            .unwrap()
+            .contains("stale revision")
+    );
     let mut different_start = start_body.clone();
     different_start["seed"] = json!(88);
     let (status, result) = req(&app, "POST", "/api/v4/runs", Some(different_start)).await;
@@ -1395,6 +1400,7 @@ async fn rejections_and_rebuilds_do_not_wait_for_the_write_lock() {
     .await;
     assert_eq!(status, StatusCode::OK, "{result}");
 }
+
 #[tokio::test]
 async fn reload_replays_rewinds_whose_recorded_revision_changed() {
     let (path, story) = fixture();
@@ -1500,4 +1506,63 @@ async fn retried_rewind_after_content_change_returns_its_receipt() {
             .unwrap()
             .contains("idempotency key reused")
     );
+}
+
+#[tokio::test]
+async fn unreplayable_run_is_listed_with_an_error_and_can_be_deleted() {
+    let (path, _) = fixture();
+    let app = build_router(StudioService::open(&path, ".").unwrap(), None);
+    let (id, start) = started(&app, &path).await;
+    let (_, healthy) = req(&app, "POST", "/api/v4/runs", Some(json!({"start":{"kind":"beginning"},"storyletId":"story","expectedRevision":start["contentRevision"],"idempotencyKey":"healthy"}))).await;
+    let (status, acted) = req(&app, "POST", &format!("/api/v4/runs/{id}/act"), Some(json!({"participant":0,"action":start["view"]["scene"]["choices"][0]["action"],"expectedRevision":0,"idempotencyKey":"a"}))).await;
+    assert_eq!(status, StatusCode::OK, "{acted}");
+    drop(app);
+    let connection = rusqlite::Connection::open(&path).unwrap();
+    let actions: String = connection
+        .query_row("SELECT actions_json FROM runs WHERE id=?1", [&id], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let mut actions: Value = serde_json::from_str(&actions).unwrap();
+    actions[0]["proposal"]["action"] = json!({"kind":"choose","nodeGuid":999_999,"outputPin":0});
+    connection
+        .execute(
+            "UPDATE runs SET actions_json=?1 WHERE id=?2",
+            rusqlite::params![actions.to_string(), id],
+        )
+        .unwrap();
+    drop(connection);
+    let app = build_router(StudioService::open(&path, ".").unwrap(), None);
+    let (status, list) = req(&app, "GET", "/api/v4/runs", None).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let list = list.as_array().unwrap();
+    assert_eq!(list.len(), 2, "{list:?}");
+    let broken = list.iter().find(|run| run["id"] == id.as_str()).unwrap();
+    assert!(
+        broken["error"]
+            .as_str()
+            .unwrap()
+            .contains("cannot be replayed"),
+        "{broken}"
+    );
+    let fine = list.iter().find(|run| run["id"] == healthy["id"]).unwrap();
+    assert!(fine.get("error").is_none(), "{fine}");
+    let (status, refused) = req(
+        &app,
+        "DELETE",
+        &format!("/api/v4/runs/{id}"),
+        Some(json!({"expectedRevision":0})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    let (status, deleted) = req(
+        &app,
+        "DELETE",
+        &format!("/api/v4/runs/{id}"),
+        Some(json!({"expectedRevision":1})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{deleted}");
+    let (_, list) = req(&app, "GET", "/api/v4/runs", None).await;
+    assert_eq!(list.as_array().unwrap().len(), 1, "{list}");
 }

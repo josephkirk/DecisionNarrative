@@ -281,6 +281,68 @@ fn rewind_can_return_forward_before_forking() {
 }
 
 #[test]
+fn retry_of_an_action_discarded_by_rewind_never_returns_a_missing_event() {
+    let (mut content, mut run) = support::actions::start();
+    content.clock = None;
+    let original = support::actions::proposal(&run, 0, RunAction::Wait, "discarded");
+    run.propose(&content, Authority::Human { seat: 0 }, original.clone())
+        .unwrap();
+    let rewind = storylet_engine::RewindRequest {
+        to_step: 0,
+        expected_revision: run.revision(),
+        idempotency_key: "back".into(),
+    };
+    run.rewind(Authority::Architect, rewind.clone()).unwrap();
+    assert!(run.rewind(Authority::Architect, rewind).unwrap().duplicate);
+    let before = serde_json::to_vec(&run).unwrap();
+    let retry = run
+        .propose(&content, Authority::Human { seat: 0 }, original.clone())
+        .unwrap_err();
+    assert!(retry.reason.contains("stale revision"), "{}", retry.reason);
+    unchanged(&run, &before);
+    let mut fresh = original;
+    fresh.expected_revision = run.revision();
+    let receipt = run
+        .propose(&content, Authority::Human { seat: 0 }, fresh)
+        .unwrap();
+    assert!(!receipt.duplicate);
+    let events = serde_json::to_value(&run).unwrap()["event_log"].clone();
+    assert!(
+        events
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["id"] == receipt.event_id)
+    );
+}
+
+#[test]
+fn forward_rewind_restores_receipts_of_the_restored_steps() {
+    let (mut content, mut run) = support::actions::start();
+    content.clock = None;
+    let first = support::actions::proposal(&run, 0, RunAction::Wait, "first");
+    let receipt = run
+        .propose(&content, Authority::Human { seat: 0 }, first.clone())
+        .unwrap();
+    for target in [0, 1] {
+        run.rewind(
+            Authority::Architect,
+            storylet_engine::RewindRequest {
+                to_step: target,
+                expected_revision: run.revision(),
+                idempotency_key: format!("navigate-{target}"),
+            },
+        )
+        .unwrap();
+    }
+    let retried = run
+        .propose(&content, Authority::Human { seat: 0 }, first)
+        .unwrap();
+    assert!(retried.duplicate);
+    assert_eq!(retried.event_id, receipt.event_id);
+}
+
+#[test]
 fn replay_operation_ignores_recorded_revisions_that_apply_operation_enforces() {
     let (mut content, mut run) = support::actions::start();
     content.clock = None;

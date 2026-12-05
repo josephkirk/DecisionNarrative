@@ -505,10 +505,20 @@ impl StudioService {
         let rev = current_revision(store)?;
         let mut out = Vec::new();
         for id in ids {
-            let row = load(store, &id)?;
-            let c = runs.ensure(&row)?;
-            let v = c.kernel.architect_view(&c.content, 0);
-            out.push(json!({"id":id,"title":v.scene.as_ref().map(|s|s.storylet.title.clone()).unwrap_or_else(||"Run".into()),"steps":v.current_step,"ending":v.ending,"stale":row.project_revision!=rev,"updatedAt":row.updated_at}));
+            let row = match load(store, &id) {
+                Ok(row) => row,
+                Err(error) => {
+                    out.push(json!({"id":id,"title":"Run","steps":0,"ending":null,"stale":true,"updatedAt":0,"error":error.message}));
+                    continue;
+                }
+            };
+            match runs.ensure(&row) {
+                Ok(c) => {
+                    let v = c.kernel.architect_view(&c.content, 0);
+                    out.push(json!({"id":id,"title":v.scene.as_ref().map(|s|s.storylet.title.clone()).unwrap_or_else(||"Run".into()),"steps":v.current_step,"ending":v.ending,"stale":row.project_revision!=rev,"updatedAt":row.updated_at}));
+                }
+                Err(error) => out.push(json!({"id":id,"title":"Run","steps":0,"ending":null,"stale":row.project_revision!=rev,"updatedAt":row.updated_at,"error":error.message})),
+            }
         }
         Ok(json!(out))
     }

@@ -257,6 +257,7 @@ struct Snapshot {
 struct RewindLogs {
     proposals: Vec<(crate::actions::ActionProposal, crate::actions::Authority)>,
     event_log: Vec<RunEvent>,
+    idempotency: BTreeMap<String, (String, crate::actions::ActionReceipt)>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -2013,9 +2014,17 @@ impl RunKernel {
         let logs = self.rewind_logs.get_or_insert_with(|| RewindLogs {
             proposals: self.proposals.clone(),
             event_log: self.event_log.clone(),
+            idempotency: BTreeMap::new(),
         });
         self.proposals = logs.proposals[..snap.proposals].to_vec();
         self.event_log = logs.event_log[..snap.event_log].to_vec();
+        let (live, discarded): (BTreeMap<_, _>, BTreeMap<_, _>) =
+            std::mem::take(&mut self.idempotency)
+                .into_iter()
+                .chain(std::mem::take(&mut logs.idempotency))
+                .partition(|(_, (_, receipt))| receipt.step <= request.to_step);
+        self.idempotency = live;
+        logs.idempotency = discarded;
         self.current_step = request.to_step;
         self.rewound = true;
         let receipt = ActionReceipt {
