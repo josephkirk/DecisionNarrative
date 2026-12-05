@@ -1177,7 +1177,8 @@ impl RunKernel {
         self.proposals.push((proposal, authority));
         self.operations.push(operation);
         self.rewind_logs = None;
-        self.snapshots[self.branch][self.current_step as usize] = self.snapshot();
+        let snapshot = self.snapshot();
+        self.snapshots[self.branch].push(snapshot);
         Ok(receipt)
     }
     pub fn explain(&self, event_id: u32) -> Option<Vec<RunEvent>> {
@@ -1423,7 +1424,6 @@ impl RunKernel {
                 "no actions left in this slot".into(),
             ));
         }
-        let backup = self.checkpoint();
         self.instance.acting_participant = participant;
         let pending = self.pending();
         let result = (|| {
@@ -1619,13 +1619,7 @@ impl RunKernel {
             self.auto_advance()?;
             Ok(())
         })();
-        match result {
-            Ok(()) => {}
-            Err(e) => {
-                self.rollback(backup);
-                return Err(e);
-            }
-        }
+        result?;
         let stalled = None;
         self.stalled = stalled.clone();
         let (mut notes, slot_advanced) = self.spend_action(content, participant, &action);
@@ -1657,9 +1651,6 @@ impl RunKernel {
             rule_plays,
         };
         self.branches[self.branch].steps.push(step);
-        let snapshot = self.snapshot();
-        self.snapshots[self.branch].push(snapshot);
-        let _ = content;
         Ok((self.current_step, stalled))
     }
     fn spend_action(
