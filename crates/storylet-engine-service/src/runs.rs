@@ -1,5 +1,5 @@
 use crate::{
-    run_content::{compile_run_content, compile_run_content_in_transaction},
+    run_content::compile_run_content,
     service::{StudioInner, StudioService, chrono_now_ms},
     store::Store,
 };
@@ -12,7 +12,7 @@ use axum::{
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, btree_map::Entry};
 use storylet_engine::{
     RewindRequest as KernelRewindRequest, RunOperation,
     actions::{ActionProposal, Authority, DecisionProvenance},
@@ -24,6 +24,41 @@ pub(crate) struct CachedRun {
     content: RunContent,
     kernel: RunKernel,
     stalled: Option<RunError>,
+}
+#[derive(Default)]
+pub(crate) struct RunCache {
+    runs: BTreeMap<String, CachedRun>,
+    rebuilds: u64,
+}
+impl RunCache {
+    fn ensure(&mut self, row: &Row) -> Result<&mut CachedRun, RunApiError> {
+        match self.runs.entry(row.id.clone()) {
+            Entry::Occupied(entry) if matches_row(entry.get(), row) => Ok(entry.into_mut()),
+            Entry::Occupied(mut entry) => {
+                self.rebuilds += 1;
+                match rebuild(row) {
+                    Ok(run) => {
+                        entry.insert(run);
+                        Ok(entry.into_mut())
+                    }
+                    Err(error) => {
+                        entry.remove();
+                        Err(error)
+                    }
+                }
+            }
+            Entry::Vacant(entry) => {
+                self.rebuilds += 1;
+                Ok(entry.insert(rebuild(row)?))
+            }
+        }
+    }
+    fn insert(&mut self, id: String, run: CachedRun) {
+        self.runs.insert(id, run);
+    }
+    fn remove(&mut self, id: &str) {
+        self.runs.remove(id);
+    }
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -48,6 +83,20 @@ struct Row {
     actions: Vec<RunOperation>,
     created_at: i64,
     updated_at: i64,
+}
+struct Base {
+    actions: Vec<RunOperation>,
+    project_revision: u64,
+    revision: u64,
+}
+impl Base {
+    fn of(row: &Row) -> Self {
+        Self {
+            actions: row.actions.clone(),
+            project_revision: row.project_revision,
+            revision: row.revision,
+        }
+    }
 }
 #[derive(Debug)]
 pub struct RunApiError {
@@ -170,6 +219,24 @@ fn save(store: &Store, row: &Row) -> Result<(), RunApiError> {
     ).map_err(RunApiError::internal)?;
     Ok(())
 }
+fn immediate(store: &Store) -> Result<rusqlite::Transaction<'_>, RunApiError> {
+    rusqlite::Transaction::new_unchecked(&store.conn, rusqlite::TransactionBehavior::Immediate)
+        .map_err(RunApiError::internal)
+}
+fn save_if_unchanged(store: &Store, base: &Base, row: &Row) -> Result<bool, RunApiError> {
+    let tx = immediate(store)?;
+    let stored = load(store, &row.id)?;
+    if stored.actions != base.actions
+        || stored.project_revision != base.project_revision
+        || stored.revision != base.revision
+        || current_revision(store)? != row.project_revision
+    {
+        return Ok(false);
+    }
+    save(store, row)?;
+    tx.commit().map_err(RunApiError::internal)?;
+    Ok(true)
+}
 fn current_revision(store: &Store) -> Result<u64, RunApiError> {
     Ok(store
         .get_project_metadata()
@@ -213,10 +280,14 @@ fn rebuild(row: &Row) -> Result<CachedRun, RunApiError> {
     let (mut kernel, mut stalled) =
         RunKernel::start_preserving_stall(&content, row.start.start.clone(), row.seed)
             .map_err(kernel_error)?;
-    for op in &row.actions {
-        kernel
-            .apply_operation(&content, op.clone())
-            .map_err(rejection)?;
+    for (index, op) in row.actions.iter().enumerate() {
+        kernel.apply_operation(&content, op.clone()).map_err(|e| {
+            RunApiError::invalid(format!(
+                "stored operation {} cannot be replayed: {}",
+                index + 1,
+                e.reason
+            ))
+        })?;
         stalled = kernel.stalled();
     }
     Ok(CachedRun {
@@ -226,17 +297,9 @@ fn rebuild(row: &Row) -> Result<CachedRun, RunApiError> {
     })
 }
 fn matches_row(c: &CachedRun, row: &Row) -> bool {
-    c.content.content_revision == row.project_revision && c.kernel.operations() == row.actions
-}
-fn cached<'a>(
-    runs: &'a mut BTreeMap<String, CachedRun>,
-    row: &Row,
-) -> Result<&'a CachedRun, RunApiError> {
-    if !runs.get(&row.id).is_some_and(|c| matches_row(c, row)) {
-        runs.remove(&row.id);
-        runs.insert(row.id.clone(), rebuild(row)?);
-    }
-    Ok(&runs[&row.id])
+    c.content.content_revision == row.project_revision
+        && c.kernel.revision() == row.revision
+        && c.kernel.operations() == row.actions
 }
 fn envelope(row: &Row, c: &CachedRun, participant: u16, current: u64) -> Value {
     let mut value = json!({"id":row.id,"revision":c.kernel.revision(),"stale":row.project_revision != current,"contentRevision":row.project_revision,"view":c.kernel.architect_view(&c.content,participant)});
@@ -248,6 +311,34 @@ fn envelope(row: &Row, c: &CachedRun, participant: u16, current: u64) -> Value {
         value["stalled"] = json!({"storyletId":storylet,"nodeGuid":node_guid});
     }
     value
+}
+fn existing_start(
+    store: &Store,
+    runs: &mut RunCache,
+    key: &str,
+    request: &str,
+) -> Result<Option<Value>, RunApiError> {
+    let existing: Option<(String, String)> = store
+        .conn
+        .query_row(
+            "SELECT id,start_request FROM runs WHERE start_key=?1",
+            [key],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(RunApiError::internal)?;
+    let Some((id, stored)) = existing else {
+        return Ok(None);
+    };
+    if stored != request {
+        return Err(RunApiError::conflict(
+            "idempotency key reused with different request",
+        ));
+    }
+    let row = load(store, &id)?;
+    let current = current_revision(store)?;
+    let c = runs.ensure(&row)?;
+    Ok(Some(envelope(&row, c, 0, current)))
 }
 fn validate_participant(c: &CachedRun, participant: u16) -> Result<(), RunApiError> {
     if participant as usize >= c.kernel.world().participants.len() {
@@ -299,41 +390,18 @@ pub struct ParticipantQuery {
     participant: Option<u16>,
 }
 impl StudioService {
+    pub async fn run_rebuilds(&self) -> u64 {
+        self.inner.lock().await.runs.rebuilds
+    }
     pub async fn run_start(&self, req: StartRequest) -> Result<Value, RunApiError> {
         require_key(&req.idempotency_key)?;
         let request = encode(&req)?;
         let mut inner = self.inner.lock().await;
         let StudioInner { store, runs } = &mut *inner;
-        let tx = rusqlite::Transaction::new_unchecked(
-            &store.conn,
-            rusqlite::TransactionBehavior::Immediate,
-        )
-        .map_err(RunApiError::internal)?;
-        let existing: Option<(String, String)> = tx
-            .query_row(
-                "SELECT id,start_request FROM runs WHERE start_key=?1",
-                [&req.idempotency_key],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()
-            .map_err(RunApiError::internal)?;
-        if let Some((id, stored)) = existing {
-            if stored != request {
-                return Err(RunApiError::conflict(
-                    "idempotency key reused with different request",
-                ));
-            }
-            let row = load(store, &id)?;
-            let c = match runs.remove(&id) {
-                Some(c) if matches_row(&c, &row) => c,
-                _ => rebuild(&row)?,
-            };
-            let result = envelope(&row, &c, 0, current_revision(store)?);
-            tx.commit().map_err(RunApiError::internal)?;
-            runs.insert(id, c);
+        if let Some(result) = existing_start(store, runs, &req.idempotency_key, &request)? {
             return Ok(result);
         }
-        let (content, default_seed) = compile_run_content_in_transaction(
+        let (content, default_seed) = compile_run_content(
             store,
             req.scenario_id.as_deref(),
             Some(req.expected_revision),
@@ -374,9 +442,10 @@ impl StudioService {
             });
         }
         let now = chrono_now_ms();
+        let key = req.idempotency_key;
         let row = Row {
             id: uuid::Uuid::new_v4().to_string(),
-            start_key: req.idempotency_key,
+            start_key: key.clone(),
             start_request: request,
             project_revision: content.content_revision,
             revision: kernel.revision(),
@@ -397,17 +466,33 @@ impl StudioService {
             kernel,
             stalled,
         };
-        let result = envelope(&row, &c, 0, current_revision(store)?);
+        let tx = immediate(store)?;
+        let taken: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM runs WHERE start_key=?1)",
+                [&key],
+                |r| r.get(0),
+            )
+            .map_err(RunApiError::internal)?;
+        if taken {
+            drop(tx);
+            return existing_start(store, runs, &key, &row.start_request)?
+                .ok_or_else(|| RunApiError::conflict("run start changed concurrently"));
+        }
+        if current_revision(store)? != row.project_revision {
+            return Err(RunApiError::conflict("stale revision"));
+        }
         save(store, &row)?;
         tx.commit().map_err(RunApiError::internal)?;
-        runs.insert(row.id.clone(), c);
+        let result = envelope(&row, &c, 0, row.project_revision);
+        runs.insert(row.id, c);
         Ok(result)
     }
     pub async fn run_list(&self) -> Result<Value, RunApiError> {
         let mut inner = self.inner.lock().await;
+        let StudioInner { store, runs } = &mut *inner;
         let ids = {
-            let mut stmt = inner
-                .store
+            let mut stmt = store
                 .conn
                 .prepare("SELECT id FROM runs ORDER BY updated_at DESC,id")
                 .map_err(RunApiError::internal)?;
@@ -417,11 +502,11 @@ impl StudioService {
             rows.collect::<Result<Vec<_>, _>>()
                 .map_err(RunApiError::internal)?
         };
-        let rev = current_revision(&inner.store)?;
+        let rev = current_revision(store)?;
         let mut out = Vec::new();
         for id in ids {
-            let row = load(&inner.store, &id)?;
-            let c = cached(&mut inner.runs, &row)?;
+            let row = load(store, &id)?;
+            let c = runs.ensure(&row)?;
             let v = c.kernel.architect_view(&c.content, 0);
             out.push(json!({"id":id,"title":v.scene.as_ref().map(|s|s.storylet.title.clone()).unwrap_or_else(||"Run".into()),"steps":v.current_step,"ending":v.ending,"stale":row.project_revision!=rev,"updatedAt":row.updated_at}));
         }
@@ -431,21 +516,21 @@ impl StudioService {
         let mut inner = self.inner.lock().await;
         let row = load(&inner.store, id)?;
         let rev = current_revision(&inner.store)?;
-        let c = cached(&mut inner.runs, &row)?;
+        let c = inner.runs.ensure(&row)?;
         validate_participant(c, participant)?;
         Ok(envelope(&row, c, participant, rev))
     }
     pub async fn run_observe(&self, id: &str, participant: u16) -> Result<Value, RunApiError> {
         let mut inner = self.inner.lock().await;
         let row = load(&inner.store, id)?;
-        let c = cached(&mut inner.runs, &row)?;
+        let c = inner.runs.ensure(&row)?;
         validate_participant(c, participant)?;
         Ok(json!(c.kernel.observe(&c.content, participant)))
     }
     pub async fn run_explain(&self, id: &str, event: u32) -> Result<Value, RunApiError> {
         let mut inner = self.inner.lock().await;
         let row = load(&inner.store, id)?;
-        let c = cached(&mut inner.runs, &row)?;
+        let c = inner.runs.ensure(&row)?;
         c.kernel
             .explain(event)
             .map(|events| json!(events))
@@ -490,173 +575,172 @@ impl StudioService {
     ) -> Result<Value, RunApiError> {
         let mut inner = self.inner.lock().await;
         let StudioInner { store, runs } = &mut *inner;
-        let prior = runs.remove(id);
-        let tx = rusqlite::Transaction::new_unchecked(
-            &store.conn,
-            rusqlite::TransactionBehavior::Immediate,
-        )
-        .map_err(RunApiError::internal)?;
         let mut row = load(store, id)?;
-        let current = current_revision(store)?;
-        if row.project_revision != current {
-            return Err(RunApiError::conflict("run is stale; reload required"));
-        }
-        let mut c = match prior {
-            Some(c) if matches_row(&c, &row) => c,
-            _ => rebuild(&row)?,
-        };
-        let op = make_op(&c.kernel)?;
-        let receipt = c
-            .kernel
-            .apply_operation(&c.content, op.clone())
-            .map_err(rejection)?;
-        if !receipt.duplicate {
-            row.actions.push(op);
+        let op = make_op(&runs.ensure(&row)?.kernel)?;
+        for attempt in 0..2 {
+            if attempt > 0 {
+                row = load(store, id)?;
+            }
+            let current = current_revision(store)?;
+            let c = runs.ensure(&row)?;
+            if row.project_revision != current {
+                return Err(RunApiError::conflict("run is stale; reload required"));
+            }
+            let receipt = c
+                .kernel
+                .apply_operation(&c.content, op.clone())
+                .map_err(rejection)?;
+            if receipt.duplicate {
+                let mut result = envelope(&row, c, participant, current);
+                result["receipt"] = json!(receipt);
+                return Ok(result);
+            }
+            c.stalled = c.kernel.stalled();
+            let base = Base::of(&row);
+            row.actions.push(op.clone());
             row.revision = c.kernel.revision();
             row.updated_at = chrono_now_ms();
-            c.stalled = c.kernel.stalled();
-            save(store, &row)?;
+            let mut result = envelope(&row, c, participant, current);
+            result["receipt"] = json!(receipt);
+            match save_if_unchanged(store, &base, &row) {
+                Ok(true) => return Ok(result),
+                Ok(false) => runs.remove(id),
+                Err(error) => {
+                    runs.remove(id);
+                    return Err(error);
+                }
+            }
         }
-        let mut result = envelope(&row, &c, participant, current);
-        result["receipt"] = json!(receipt);
-        tx.commit().map_err(RunApiError::internal)?;
-        runs.insert(row.id, c);
-        Ok(result)
+        Err(RunApiError::conflict(
+            "run changed concurrently; retry the request",
+        ))
     }
     pub async fn run_why_not(&self, id: &str, participant: u16) -> Result<Value, RunApiError> {
         let mut inner = self.inner.lock().await;
         let row = load(&inner.store, id)?;
-        let c = cached(&mut inner.runs, &row)?;
+        let c = inner.runs.ensure(&row)?;
         validate_participant(c, participant)?;
         Ok(json!({"nearMisses":c.kernel.why_not(&c.content,participant,10)}))
     }
     pub async fn run_inspect(&self, id: &str, participant: u16) -> Result<Value, RunApiError> {
         let mut inner = self.inner.lock().await;
         let row = load(&inner.store, id)?;
-        let c = cached(&mut inner.runs, &row)?;
+        let c = inner.runs.ensure(&row)?;
         validate_participant(c, participant)?;
         Ok(json!(c.kernel.inspect(&c.content, participant)))
     }
     pub async fn run_reload(&self, id: &str, req: RevisionRequest) -> Result<Value, RunApiError> {
         let mut inner = self.inner.lock().await;
         let StudioInner { store, runs } = &mut *inner;
-        let prior = runs.remove(id);
-        let tx = rusqlite::Transaction::new_unchecked(
-            &store.conn,
-            rusqlite::TransactionBehavior::Immediate,
-        )
-        .map_err(RunApiError::internal)?;
-        let mut row = load(store, id)?;
-        let c0 = match prior {
-            Some(c) if matches_row(&c, &row) => c,
-            _ => rebuild(&row)?,
-        };
-        let current = current_revision(store)?;
-        if row.project_revision == current {
-            let result = envelope(&row, &c0, 0, current);
-            tx.commit().map_err(RunApiError::internal)?;
-            runs.insert(row.id, c0);
-            return Ok(result);
-        }
-        if c0.kernel.revision() != req.expected_revision {
-            return Err(RunApiError::conflict("stale revision"));
-        }
-        let (content, _) = compile_run_content_in_transaction(
-            store,
-            row.start.scenario_id.as_deref(),
-            None,
-            row.start.storylet_id.as_deref(),
-        )
-        .map_err(RunApiError::invalid)?;
-        let content = match row.start.participant_config {
-            Some(config) => storylet_engine::chrono_explore::configured_content(&content, config),
-            None => content,
-        };
-
-        if row.start.content.catalog.space() != content.catalog.space()
-            || row.start.content.registry != content.registry
-            || row.start.content.participant_indices != content.participant_indices
-            || row.start.content.implicit_participant != content.implicit_participant
-            || row
-                .start
-                .content
-                .initial_world
-                .vertices
-                .iter()
-                .map(|v| (&v.vertex_id, v.entity_index))
-                .collect::<Vec<_>>()
-                != content
+        for _ in 0..2 {
+            let row = load(store, id)?;
+            let current = current_revision(store)?;
+            if row.project_revision == current {
+                let c = runs.ensure(&row)?;
+                return Ok(envelope(&row, c, 0, current));
+            }
+            if row.revision != req.expected_revision {
+                return Err(RunApiError::conflict("stale revision"));
+            }
+            let (content, _) = compile_run_content(
+                store,
+                row.start.scenario_id.as_deref(),
+                None,
+                row.start.storylet_id.as_deref(),
+            )
+            .map_err(RunApiError::invalid)?;
+            let content = match row.start.participant_config {
+                Some(config) => {
+                    storylet_engine::chrono_explore::configured_content(&content, config)
+                }
+                None => content,
+            };
+            if row.start.content.catalog.space() != content.catalog.space()
+                || row.start.content.registry != content.registry
+                || row.start.content.participant_indices != content.participant_indices
+                || row.start.content.implicit_participant != content.implicit_participant
+                || row
+                    .start
+                    .content
                     .initial_world
                     .vertices
                     .iter()
                     .map(|v| (&v.vertex_id, v.entity_index))
                     .collect::<Vec<_>>()
-        {
-            return Err(RunApiError::conflict(
-                "compiled identity changed; cannot safely reload",
-            ));
-        }
-        let (mut kernel, mut stalled) =
-            RunKernel::start_preserving_stall(&content, row.start.start.clone(), row.seed)
-                .map_err(kernel_error)?;
-        let mut replayed = 0usize;
-        let mut kept = 0usize;
-        let mut diverged = None;
-        for op in &row.actions {
-            let result = kernel.apply_operation(&content, op.clone());
-            stalled = kernel.stalled();
-            if result.is_err() {
-                diverged = Some((replayed + 1) as u32);
-                break;
+                    != content
+                        .initial_world
+                        .vertices
+                        .iter()
+                        .map(|v| (&v.vertex_id, v.entity_index))
+                        .collect::<Vec<_>>()
+            {
+                return Err(RunApiError::conflict(
+                    "compiled identity changed; cannot safely reload",
+                ));
             }
-            if matches!(op, RunOperation::Action { .. }) {
-                replayed += 1;
+            let (mut kernel, mut stalled) =
+                RunKernel::start_preserving_stall(&content, row.start.start.clone(), row.seed)
+                    .map_err(kernel_error)?;
+            let mut replayed = 0usize;
+            let mut kept = 0usize;
+            let mut diverged = None;
+            for op in &row.actions {
+                if kernel.apply_operation(&content, op.clone()).is_err() {
+                    diverged = Some((replayed + 1) as u32);
+                    break;
+                }
+                stalled = kernel.stalled();
+                if matches!(op, RunOperation::Action { .. }) {
+                    replayed += 1;
+                }
+                kept += 1;
             }
-            kept += 1;
+            let base = Base::of(&row);
+            let mut row = row;
+            row.actions.truncate(kept);
+            row.project_revision = content.content_revision;
+            row.revision = kernel.revision();
+            row.start.content = content.clone();
+            row.updated_at = chrono_now_ms();
+            if save_if_unchanged(store, &base, &row)? {
+                let c = CachedRun {
+                    content,
+                    kernel,
+                    stalled,
+                };
+                let mut result = envelope(&row, &c, 0, row.project_revision);
+                result["replayed"] = json!(replayed);
+                result["divergedAt"] = json!(diverged);
+                runs.insert(row.id, c);
+                return Ok(result);
+            }
         }
-        row.actions.truncate(kept);
-        row.project_revision = content.content_revision;
-        row.revision = kernel.revision();
-        row.start.content = content.clone();
-        row.updated_at = chrono_now_ms();
-        let c = CachedRun {
-            content,
-            kernel,
-            stalled,
-        };
-        let mut result = envelope(&row, &c, 0, current_revision(store)?);
-        result["replayed"] = json!(replayed);
-        result["divergedAt"] = json!(diverged);
-        save(store, &row)?;
-        tx.commit().map_err(RunApiError::internal)?;
-        runs.insert(row.id.clone(), c);
-        Ok(result)
+        Err(RunApiError::conflict(
+            "run changed concurrently; retry the request",
+        ))
     }
     pub async fn run_delete(&self, id: &str, req: RevisionRequest) -> Result<Value, RunApiError> {
         let mut inner = self.inner.lock().await;
         let StudioInner { store, runs } = &mut *inner;
-        let prior = runs.remove(id);
-        let tx = rusqlite::Transaction::new_unchecked(
-            &store.conn,
-            rusqlite::TransactionBehavior::Immediate,
-        )
-        .map_err(RunApiError::internal)?;
-        match load(store, id) {
-            Ok(row) => {
-                let c = match prior {
-                    Some(c) if matches_row(&c, &row) => c,
-                    _ => rebuild(&row)?,
-                };
-                if c.kernel.revision() != req.expected_revision {
-                    return Err(RunApiError::conflict("stale revision"));
-                }
-                tx.execute("DELETE FROM runs WHERE id=?1", [id])
-                    .map_err(RunApiError::internal)?;
+        let deleted = store
+            .conn
+            .execute(
+                "DELETE FROM runs WHERE id=?1 AND revision=?2",
+                params![id, req.expected_revision as i64],
+            )
+            .map_err(RunApiError::internal)?;
+        if deleted == 0 {
+            let present: bool = store
+                .conn
+                .query_row("SELECT EXISTS(SELECT 1 FROM runs WHERE id=?1)", [id], |r| {
+                    r.get(0)
+                })
+                .map_err(RunApiError::internal)?;
+            if present {
+                return Err(RunApiError::conflict("stale revision"));
             }
-            Err(e) if e.status == StatusCode::NOT_FOUND => {}
-            Err(e) => return Err(e),
         }
-        tx.commit().map_err(RunApiError::internal)?;
+        runs.remove(id);
         Ok(json!({"ok":true}))
     }
 }

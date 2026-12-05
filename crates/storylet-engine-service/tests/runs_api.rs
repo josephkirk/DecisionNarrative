@@ -1236,3 +1236,162 @@ async fn compiled_run_content_is_served_for_native_hosts() {
     assert_eq!(content["contentRevision"], 3);
     assert!(!content["rootAsset"]["nodes"].as_array().unwrap().is_empty());
 }
+
+async fn started(app: &axum::Router, path: &std::path::Path) -> (String, Value) {
+    let store = storylet_engine_service::store::Store::open(path).unwrap();
+    let revision = store.get_project_metadata().unwrap().revision;
+    drop(store);
+    let (status, start) = req(
+        app,
+        "POST",
+        "/api/v4/runs",
+        Some(json!({"start":{"kind":"beginning"},"storyletId":"story","expectedRevision":revision,"idempotencyKey":"start"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{start}");
+    (start["id"].as_str().unwrap().to_string(), start)
+}
+
+fn touch_project(path: &std::path::Path) {
+    let store = storylet_engine_service::store::Store::open(path).unwrap();
+    let place = json!({"id":"dock","name":"Dock","tags":["location.dock"],"traits":[{"id":"location","template_id":"system.location","values":{}}]});
+    store
+        .save_content("entities", "dock", &place.to_string(), 1, None)
+        .unwrap();
+}
+
+#[tokio::test]
+async fn rejected_requests_keep_the_cached_run() {
+    let (path, _) = fixture();
+    let service = StudioService::open(&path, ".").unwrap();
+    let app = build_router(service.clone(), None);
+    let (id, start) = started(&app, &path).await;
+    let act = format!("/api/v4/runs/{id}/act");
+    let rewind = format!("/api/v4/runs/{id}/rewind");
+    let choice = start["view"]["scene"]["choices"][0]["action"].clone();
+    let (status, acted) = req(
+        &app,
+        "POST",
+        &act,
+        Some(json!({"participant":0,"action":choice,"expectedRevision":0,"idempotencyKey":"a"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{acted}");
+    let rebuilds = service.run_rebuilds().await;
+    for (uri, body, expected) in [
+        (
+            &act,
+            json!({"participant":0,"action":choice,"expectedRevision":0,"idempotencyKey":"b"}),
+            StatusCode::CONFLICT,
+        ),
+        (
+            &act,
+            json!({"participant":0,"action":{"kind":"choose","nodeGuid":999_999,"outputPin":0},"expectedRevision":1,"idempotencyKey":"c"}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            &act,
+            json!({"participant":0,"action":{"kind":"wait"},"expectedRevision":1,"idempotencyKey":"a"}),
+            StatusCode::CONFLICT,
+        ),
+        (
+            &rewind,
+            json!({"toStep":0,"expectedRevision":0,"idempotencyKey":"r"}),
+            StatusCode::CONFLICT,
+        ),
+        (
+            &rewind,
+            json!({"toStep":9,"expectedRevision":1,"idempotencyKey":"r"}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
+        let (status, result) = req(&app, "POST", uri, Some(body)).await;
+        assert_eq!(status, expected, "{result}");
+    }
+    let (status, rewound) = req(
+        &app,
+        "POST",
+        &rewind,
+        Some(json!({"toStep":0,"expectedRevision":1,"idempotencyKey":"r"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{rewound}");
+    touch_project(&path);
+    let (status, stale) = req(
+        &app,
+        "POST",
+        &act,
+        Some(json!({"participant":0,"action":choice,"expectedRevision":2,"idempotencyKey":"d"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{stale}");
+    let (status, view) = req(&app, "GET", &format!("/api/v4/runs/{id}"), None).await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["stale"], true);
+    assert_eq!(service.run_rebuilds().await, rebuilds);
+}
+
+#[tokio::test]
+async fn rejections_and_rebuilds_do_not_wait_for_the_write_lock() {
+    let (path, _) = fixture();
+    let app = build_router(StudioService::open(&path, ".").unwrap(), None);
+    let (id, start) = started(&app, &path).await;
+    let choice = start["view"]["scene"]["choices"][0]["action"].clone();
+    let (status, acted) = req(
+        &app,
+        "POST",
+        &format!("/api/v4/runs/{id}/act"),
+        Some(json!({"participant":0,"action":choice,"expectedRevision":0,"idempotencyKey":"a"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{acted}");
+    let cold = build_router(StudioService::open(&path, ".").unwrap(), None);
+    let writer = rusqlite::Connection::open(&path).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let started_at = std::time::Instant::now();
+    let (status, result) = req(
+        &cold,
+        "POST",
+        &format!("/api/v4/runs/{id}/act"),
+        Some(json!({"participant":0,"action":choice,"expectedRevision":0,"idempotencyKey":"b"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{result}");
+    let (status, result) = req(
+        &cold,
+        "POST",
+        &format!("/api/v4/runs/{id}/rewind"),
+        Some(json!({"toStep":0,"expectedRevision":0,"idempotencyKey":"r"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{result}");
+    let (status, result) = req(
+        &cold,
+        "POST",
+        &format!("/api/v4/runs/{id}/reload"),
+        Some(json!({"expectedRevision":1})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let (status, result) = req(
+        &cold,
+        "POST",
+        &format!("/api/v4/runs/{id}/act"),
+        Some(json!({"participant":0,"action":choice,"expectedRevision":0,"idempotencyKey":"a"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["receipt"]["duplicate"], true);
+    let (status, result) = req(&cold, "POST", "/api/v4/runs", Some(json!({"start":{"kind":"beginning"},"storyletId":"story","expectedRevision":start["contentRevision"],"idempotencyKey":"start"}))).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert!(started_at.elapsed() < std::time::Duration::from_secs(2));
+    writer.execute_batch("ROLLBACK").unwrap();
+    let (status, result) = req(
+        &cold,
+        "POST",
+        &format!("/api/v4/runs/{id}/rewind"),
+        Some(json!({"toStep":0,"expectedRevision":1,"idempotencyKey":"r"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+}

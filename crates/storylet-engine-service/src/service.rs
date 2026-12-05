@@ -56,7 +56,7 @@ pub struct StudioService {
 
 pub(crate) struct StudioInner {
     pub(crate) store: Store,
-    pub(crate) runs: BTreeMap<String, crate::runs::CachedRun>,
+    pub(crate) runs: crate::runs::RunCache,
 }
 
 fn validate_and_normalize_bundle(bundle: &mut ProjectBundle) -> Vec<String> {
@@ -140,7 +140,7 @@ impl StudioService {
         Ok(Self {
             inner: Arc::new(Mutex::new(StudioInner {
                 store,
-                runs: BTreeMap::new(),
+                runs: crate::runs::RunCache::default(),
             })),
             resource_root: res_root,
             coverage_running,

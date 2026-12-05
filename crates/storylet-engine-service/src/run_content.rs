@@ -99,7 +99,7 @@ pub(crate) fn compile_run_content(
     Ok(result)
 }
 
-pub(crate) fn compile_run_content_in_transaction(
+fn compile_run_content_in_transaction(
     store: &Store,
     scenario_id: Option<&str>,
     expected_revision: Option<u64>,
