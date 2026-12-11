@@ -28,29 +28,22 @@ pub(crate) struct CachedRun {
 #[derive(Default)]
 pub(crate) struct RunCache {
     runs: BTreeMap<String, CachedRun>,
-    rebuilds: u64,
 }
 impl RunCache {
     fn ensure(&mut self, row: &Row) -> Result<&mut CachedRun, RunApiError> {
         match self.runs.entry(row.id.clone()) {
             Entry::Occupied(entry) if matches_row(entry.get(), row) => Ok(entry.into_mut()),
-            Entry::Occupied(mut entry) => {
-                self.rebuilds += 1;
-                match rebuild(row) {
-                    Ok(run) => {
-                        entry.insert(run);
-                        Ok(entry.into_mut())
-                    }
-                    Err(error) => {
-                        entry.remove();
-                        Err(error)
-                    }
+            Entry::Occupied(mut entry) => match rebuild(row) {
+                Ok(run) => {
+                    entry.insert(run);
+                    Ok(entry.into_mut())
                 }
-            }
-            Entry::Vacant(entry) => {
-                self.rebuilds += 1;
-                Ok(entry.insert(rebuild(row)?))
-            }
+                Err(error) => {
+                    entry.remove();
+                    Err(error)
+                }
+            },
+            Entry::Vacant(entry) => Ok(entry.insert(rebuild(row)?)),
         }
     }
     fn insert(&mut self, id: String, run: CachedRun) {
@@ -390,9 +383,6 @@ pub struct ParticipantQuery {
     participant: Option<u16>,
 }
 impl StudioService {
-    pub async fn run_rebuilds(&self) -> u64 {
-        self.inner.lock().await.runs.rebuilds
-    }
     pub async fn run_start(&self, req: StartRequest) -> Result<Value, RunApiError> {
         require_key(&req.idempotency_key)?;
         let request = encode(&req)?;
@@ -494,30 +484,32 @@ impl StudioService {
         let ids = {
             let mut stmt = store
                 .conn
-                .prepare("SELECT id FROM runs ORDER BY updated_at DESC,id")
+                .prepare("SELECT id, revision FROM runs ORDER BY updated_at DESC,id")
                 .map_err(RunApiError::internal)?;
             let rows = stmt
-                .query_map([], |r| r.get::<_, String>(0))
+                .query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64))
+                })
                 .map_err(RunApiError::internal)?;
             rows.collect::<Result<Vec<_>, _>>()
                 .map_err(RunApiError::internal)?
         };
         let rev = current_revision(store)?;
         let mut out = Vec::new();
-        for id in ids {
+        for (id, revision) in ids {
             let row = match load(store, &id) {
                 Ok(row) => row,
                 Err(error) => {
-                    out.push(json!({"id":id,"title":"Run","steps":0,"ending":null,"stale":true,"updatedAt":0,"error":error.message}));
+                    out.push(json!({"id":id,"revision":revision,"title":"Run","steps":0,"ending":null,"stale":true,"updatedAt":0,"error":error.message}));
                     continue;
                 }
             };
             match runs.ensure(&row) {
                 Ok(c) => {
                     let v = c.kernel.architect_view(&c.content, 0);
-                    out.push(json!({"id":id,"title":v.scene.as_ref().map(|s|s.storylet.title.clone()).unwrap_or_else(||"Run".into()),"steps":v.current_step,"ending":v.ending,"stale":row.project_revision!=rev,"updatedAt":row.updated_at}));
+                    out.push(json!({"id":id,"revision":revision,"title":v.scene.as_ref().map(|s|s.storylet.title.clone()).unwrap_or_else(||"Run".into()),"steps":v.current_step,"ending":v.ending,"stale":row.project_revision!=rev,"updatedAt":row.updated_at}));
                 }
-                Err(error) => out.push(json!({"id":id,"title":"Run","steps":0,"ending":null,"stale":row.project_revision!=rev,"updatedAt":row.updated_at,"error":error.message})),
+                Err(error) => out.push(json!({"id":id,"revision":revision,"title":"Run","steps":0,"ending":null,"stale":row.project_revision!=rev,"updatedAt":row.updated_at,"error":error.message})),
             }
         }
         Ok(json!(out))

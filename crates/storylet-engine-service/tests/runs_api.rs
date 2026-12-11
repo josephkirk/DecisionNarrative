@@ -1268,11 +1268,11 @@ fn touch_project(path: &std::path::Path) {
 #[tokio::test]
 async fn rejected_requests_keep_the_cached_run() {
     let (path, _) = fixture();
-    let service = StudioService::open(&path, ".").unwrap();
-    let app = build_router(service.clone(), None);
+    let app = build_router(StudioService::open(&path, ".").unwrap(), None);
     let (id, start) = started(&app, &path).await;
     let act = format!("/api/v4/runs/{id}/act");
     let rewind = format!("/api/v4/runs/{id}/rewind");
+    let view_uri = format!("/api/v4/runs/{id}");
     let choice = start["view"]["scene"]["choices"][0]["action"].clone();
     let (status, acted) = req(
         &app,
@@ -1282,7 +1282,23 @@ async fn rejected_requests_keep_the_cached_run() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{acted}");
-    let rebuilds = service.run_rebuilds().await;
+    let poison_stored_content = || {
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        let start: String = connection
+            .query_row("SELECT start_json FROM runs WHERE id=?1", [&id], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let mut start: Value = serde_json::from_str(&start).unwrap();
+        start["content"]["rootAsset"]["nodes"] = json!([]);
+        connection
+            .execute(
+                "UPDATE runs SET start_json=?1 WHERE id=?2",
+                rusqlite::params![start.to_string(), id],
+            )
+            .unwrap();
+    };
+    poison_stored_content();
     for (uri, body, expected) in [
         (
             &act,
@@ -1312,6 +1328,9 @@ async fn rejected_requests_keep_the_cached_run() {
     ] {
         let (status, result) = req(&app, "POST", uri, Some(body)).await;
         assert_eq!(status, expected, "{result}");
+        let (status, view) = req(&app, "GET", &view_uri, None).await;
+        assert_eq!(status, StatusCode::OK, "{view}");
+        assert_eq!(view["revision"], 1, "{view}");
     }
     let (status, rewound) = req(
         &app,
@@ -1321,6 +1340,7 @@ async fn rejected_requests_keep_the_cached_run() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{rewound}");
+    poison_stored_content();
     touch_project(&path);
     let (status, stale) = req(
         &app,
@@ -1330,10 +1350,13 @@ async fn rejected_requests_keep_the_cached_run() {
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{stale}");
-    let (status, view) = req(&app, "GET", &format!("/api/v4/runs/{id}"), None).await;
+    let (status, view) = req(&app, "GET", &view_uri, None).await;
     assert_eq!(status, StatusCode::OK, "{view}");
     assert_eq!(view["stale"], true);
-    assert_eq!(service.run_rebuilds().await, rebuilds);
+    assert_eq!(view["revision"], 2, "{view}");
+    let fresh = build_router(StudioService::open(&path, ".").unwrap(), None);
+    let (status, rebuilt) = req(&fresh, "GET", &view_uri, None).await;
+    assert_ne!(status, StatusCode::OK, "{rebuilt}");
 }
 
 #[tokio::test]
@@ -1514,10 +1537,18 @@ async fn unreplayable_run_is_listed_with_an_error_and_can_be_deleted() {
     let app = build_router(StudioService::open(&path, ".").unwrap(), None);
     let (id, start) = started(&app, &path).await;
     let (_, healthy) = req(&app, "POST", "/api/v4/runs", Some(json!({"start":{"kind":"beginning"},"storyletId":"story","expectedRevision":start["contentRevision"],"idempotencyKey":"healthy"}))).await;
+    let (_, unreadable) = req(&app, "POST", "/api/v4/runs", Some(json!({"start":{"kind":"beginning"},"storyletId":"story","expectedRevision":start["contentRevision"],"idempotencyKey":"unreadable"}))).await;
+    let unreadable = unreadable["id"].as_str().unwrap().to_string();
     let (status, acted) = req(&app, "POST", &format!("/api/v4/runs/{id}/act"), Some(json!({"participant":0,"action":start["view"]["scene"]["choices"][0]["action"],"expectedRevision":0,"idempotencyKey":"a"}))).await;
     assert_eq!(status, StatusCode::OK, "{acted}");
     drop(app);
     let connection = rusqlite::Connection::open(&path).unwrap();
+    connection
+        .execute(
+            "UPDATE runs SET actions_json='{' WHERE id=?1",
+            [&unreadable],
+        )
+        .unwrap();
     let actions: String = connection
         .query_row("SELECT actions_json FROM runs WHERE id=?1", [&id], |r| {
             r.get(0)
@@ -1536,7 +1567,7 @@ async fn unreplayable_run_is_listed_with_an_error_and_can_be_deleted() {
     let (status, list) = req(&app, "GET", "/api/v4/runs", None).await;
     assert_eq!(status, StatusCode::OK, "{list}");
     let list = list.as_array().unwrap();
-    assert_eq!(list.len(), 2, "{list:?}");
+    assert_eq!(list.len(), 3, "{list:?}");
     let broken = list.iter().find(|run| run["id"] == id.as_str()).unwrap();
     assert!(
         broken["error"]
@@ -1545,24 +1576,34 @@ async fn unreplayable_run_is_listed_with_an_error_and_can_be_deleted() {
             .contains("cannot be replayed"),
         "{broken}"
     );
+    assert_eq!(broken["revision"], 1, "{broken}");
     let fine = list.iter().find(|run| run["id"] == healthy["id"]).unwrap();
     assert!(fine.get("error").is_none(), "{fine}");
+    assert_eq!(fine["revision"], 0, "{fine}");
+    let unreadable_entry = list
+        .iter()
+        .find(|run| run["id"] == unreadable.as_str())
+        .unwrap();
+    assert!(unreadable_entry["error"].is_string(), "{unreadable_entry}");
+    assert_eq!(unreadable_entry["revision"], 0, "{unreadable_entry}");
     let (status, refused) = req(
         &app,
         "DELETE",
         &format!("/api/v4/runs/{id}"),
-        Some(json!({"expectedRevision":0})),
+        Some(json!({"expectedRevision":broken["revision"].as_u64().unwrap() + 1})),
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{refused}");
-    let (status, deleted) = req(
-        &app,
-        "DELETE",
-        &format!("/api/v4/runs/{id}"),
-        Some(json!({"expectedRevision":1})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{deleted}");
+    for entry in [broken, unreadable_entry] {
+        let (status, deleted) = req(
+            &app,
+            "DELETE",
+            &format!("/api/v4/runs/{}", entry["id"].as_str().unwrap()),
+            Some(json!({"expectedRevision":entry["revision"]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{deleted}");
+    }
     let (_, list) = req(&app, "GET", "/api/v4/runs", None).await;
     assert_eq!(list.as_array().unwrap().len(), 1, "{list}");
 }
