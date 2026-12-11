@@ -580,6 +580,35 @@ fn rule_play_is_undone_by_rewind() {
 }
 
 #[test]
+fn rule_play_overflow_after_the_human_event_restores_the_kernel_bytes() {
+    let content = with_rules(&[(1, "fact.a", 0)]);
+    let mut serialized = serde_json::to_value(started(&content)).unwrap();
+    serialized["revision"] = serde_json::Value::from(u64::MAX - 1);
+    let mut run: RunKernel = serde_json::from_value(serialized).unwrap();
+    let before = serde_json::to_vec(&run).unwrap();
+    let rejection = run
+        .propose(
+            &content,
+            storylet_engine::Authority::Human { seat: 0 },
+            storylet_engine::ActionProposal {
+                schema_version: 1,
+                actor: 0,
+                action: RunAction::Wait,
+                expected_revision: run.revision(),
+                idempotency_key: "overflow-in-rule-pass".into(),
+                provenance: None,
+            },
+        )
+        .unwrap_err();
+    assert!(
+        rejection.reason.contains("revision overflow"),
+        "{}",
+        rejection.reason
+    );
+    assert_eq!(serde_json::to_vec(&run).unwrap(), before);
+}
+
+#[test]
 fn storylets_played_by_a_rule_participant_are_not_offered_to_humans() {
     let content = with_rules(&[(1, "fact.a", 0)]);
     let run = started(&content);

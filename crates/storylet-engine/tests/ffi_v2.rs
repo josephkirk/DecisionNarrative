@@ -1,6 +1,6 @@
-#[allow(dead_code)]
-#[path = "support/weirs_crossing.rs"]
-mod weirs_crossing;
+#[path = "support/mod.rs"]
+mod support;
+use support::weirs_crossing;
 
 use serde_json::Value;
 use std::{

@@ -165,9 +165,13 @@ fn branch_failure_after_rewind_preserves_kernel() {
     let mut run: storylet_engine::RunKernel = serde_json::from_value(serialized).unwrap();
     let before = serde_json::to_vec(&run).unwrap();
     let proposal = support::actions::proposal(&run, 0, RunAction::Wait, "overflow-branch");
+    let rejection = run
+        .propose(&content, Authority::Human { seat: 0 }, proposal)
+        .unwrap_err();
     assert!(
-        run.propose(&content, Authority::Human { seat: 0 }, proposal)
-            .is_err()
+        rejection.reason.contains("revision overflow"),
+        "{}",
+        rejection.reason
     );
     unchanged(&run, &before);
 }
@@ -340,6 +344,38 @@ fn forward_rewind_restores_receipts_of_the_restored_steps() {
         .unwrap();
     assert!(retried.duplicate);
     assert_eq!(retried.event_id, receipt.event_id);
+}
+
+#[test]
+fn a_key_reused_after_its_action_was_discarded_keeps_its_live_receipt() {
+    let (mut content, mut run) = support::actions::start();
+    content.clock = None;
+    support::actions::submit(&mut run, &content, 0, RunAction::Wait, "k").unwrap();
+    let rewind = |run: &mut storylet_engine::RunKernel, to_step: u32, key: &str| {
+        run.rewind(
+            Authority::Architect,
+            storylet_engine::RewindRequest {
+                to_step,
+                expected_revision: run.revision(),
+                idempotency_key: key.into(),
+            },
+        )
+    };
+    rewind(&mut run, 0, "r1").unwrap();
+    let reused = storylet_engine::RewindRequest {
+        to_step: 0,
+        expected_revision: run.revision(),
+        idempotency_key: "k".into(),
+    };
+    let accepted = run.rewind(Authority::Architect, reused.clone()).unwrap();
+    assert!(!accepted.duplicate);
+    rewind(&mut run, 1, "r3").unwrap();
+    let before = serde_json::to_vec(&run).unwrap();
+    let retried = run.rewind(Authority::Architect, reused).unwrap();
+    assert!(retried.duplicate);
+    assert_eq!(retried.revision, accepted.revision);
+    assert_eq!(retried.step, 0);
+    unchanged(&run, &before);
 }
 
 #[test]

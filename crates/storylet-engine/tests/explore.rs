@@ -9,9 +9,9 @@ fn seeded_rng_repeats_the_prototype_sequence() {
     );
 }
 
-#[allow(dead_code)]
-#[path = "support/weirs_crossing.rs"]
-mod weirs_crossing;
+#[path = "support/mod.rs"]
+mod support;
+use support::weirs_crossing;
 
 #[test]
 fn exploration_is_repeatable_and_counts_milestone_routes() {

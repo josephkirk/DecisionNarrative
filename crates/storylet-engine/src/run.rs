@@ -2018,11 +2018,15 @@ impl RunKernel {
         });
         self.proposals = logs.proposals[..snap.proposals].to_vec();
         self.event_log = logs.event_log[..snap.event_log].to_vec();
-        let (live, discarded): (BTreeMap<_, _>, BTreeMap<_, _>) =
-            std::mem::take(&mut self.idempotency)
-                .into_iter()
-                .chain(std::mem::take(&mut logs.idempotency))
-                .partition(|(_, (_, receipt))| receipt.step <= request.to_step);
+        let current = std::mem::take(&mut self.idempotency);
+        let restorable: Vec<_> = std::mem::take(&mut logs.idempotency)
+            .into_iter()
+            .filter(|(key, _)| !current.contains_key(key))
+            .collect();
+        let (live, discarded): (BTreeMap<_, _>, BTreeMap<_, _>) = restorable
+            .into_iter()
+            .chain(current)
+            .partition(|(_, (_, receipt))| receipt.step <= request.to_step);
         self.idempotency = live;
         logs.idempotency = discarded;
         self.current_step = request.to_step;
