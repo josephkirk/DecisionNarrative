@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
 import {
-  choiceForKey, chronicleRows, hasClock, moveBlockText, moveForKey, nearMissText, showParticipantTabs,
+  choiceForKey, chronicleRows, hasClock, moveBlockText, moveForKey, nearMissText, runSummaryBadge, showParticipantTabs,
 } from "../../src/web/studio/runModel.ts";
-import type { ChoiceView, MoveOption, RunView } from "../../src/web/studio/contracts.ts";
+import type { ChoiceView, MoveOption, RunSummary, RunView } from "../../src/web/studio/contracts.ts";
 
 function view(over: Partial<RunView> = {}, choices: ChoiceView[] = []): RunView {
   return {
@@ -209,4 +209,13 @@ test("causal rows read as steps by named participants with the explained event l
     { id: 4, text: "Step 2 · Bram · Started a storylet", cause: false },
   ]);
   expect(actionText({ kind: "tell", to: 1, fact: 2 })).toBe("Shared a fact");
+});
+
+test("a run that cannot replay shows only the replay badge", () => {
+  const run: RunSummary = { id: "r", revision: 2, title: "Run", steps: 0, ending: null, stale: true, updatedAt: 0 };
+  expect(runSummaryBadge({ ...run, error: "stored operation 1 cannot be replayed" })).toEqual({
+    label: "Cannot replay", detail: "stored operation 1 cannot be replayed",
+  });
+  expect(runSummaryBadge(run)).toEqual({ label: "Content changed", detail: null });
+  expect(runSummaryBadge({ ...run, stale: false })).toBeNull();
 });

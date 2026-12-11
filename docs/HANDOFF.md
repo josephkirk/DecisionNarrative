@@ -34,6 +34,20 @@ External MCP agents remain supported. The Vue studio publishes the active view, 
 
 The MCP server and studio use the same local project database. Context is a local UI snapshot with a capture timestamp and freshness signal; it does not authorize unrelated edits.
 
+## Play run persistence
+
+Starting a run uses the project revision and an idempotency key. Retrying the same start request returns the existing run while its row exists. Reusing the key with a different request is a conflict.
+
+Actions and Architect rewinds share the kernel's key space. Both require the current run revision and a key. A successful rewind advances the revision even when it moves the timeline to an earlier step. A rewind drops the keys of the steps it discards, so retrying one of them is checked as a new request instead of returning a receipt for a discarded event; rewinding forward to a step that still exists restores its keys. Retrying a recorded key returns its receipt even after the project content changed and the run became stale. The service persists the ordered operations and the run revision, so a restart can reproduce the branch, revision, and retry receipts.
+
+The service keeps the replayed kernel in memory. A rejected request leaves that cached kernel in place. Replay and content compilation run before the SQLite write transaction; inside it the service checks that the stored operations, run revision and project revision are unchanged, retries once if another instance wrote first, and only then saves. Two service instances can share one database.
+
+Reload and delete take an expected run revision. Reloading a run that already uses the current project content returns the current envelope. Reloading after an edit replays the stored operations without enforcing their recorded revisions, because a content change can change how many events, and therefore revisions, a step produces. `divergedAt` is the step of the first operation that no longer applies, and the operations from there on are dropped. Delete compares the stored run revision and works even when the run no longer replays. Deleting an absent run succeeds, including a retry after a service restart. The run list keeps a run that no longer replays and marks it with an `error` field. Every list entry carries the stored run `revision`, including entries with an `error`, so a client can pass it to delete as `expectedRevision`.
+
+After a conflict on act, rewind or reload, the Play view reads the run again and shows its latest state with a note that says whether it changed elsewhere or needs a reload. A retry of the same action after a network failure reuses its idempotency key.
+
+The store schema is version 9 and adds the run revision column. Version 8 databases, including the ones with the earlier `run_idempotency` table, are rejected with an error that names the outdated runs schema; there is no migration. The default database files are now `data/storylet_studio_v9.db` and `data/storylet_studio_v9_clean.db`. Set `STORYLET_STUDIO_DB_PATH` to a new file to keep using a different path.
+
 ## Build and verification
 
 ```sh
@@ -45,7 +59,7 @@ cargo test --manifest-path crates/storylet-engine/Cargo.toml
 cargo test --manifest-path crates/storylet-engine-service/Cargo.toml
 ```
 
-`bun run play` uses `data/storylet_studio_v8.db` and shares it with the default MCP server. `bun run play:fresh` opens the separate `data/storylet_studio_v8_clean.db` workspace. Earlier schema versions are rejected without migration; use temporary or in-memory databases for isolated checks.
+`bun run play` uses `data/storylet_studio_v9.db` and shares it with the default MCP server. `bun run play:fresh` opens the separate `data/storylet_studio_v9_clean.db` workspace. Earlier schema versions are rejected without migration; use temporary or in-memory databases for isolated checks.
 
 ## Workspace safety
 

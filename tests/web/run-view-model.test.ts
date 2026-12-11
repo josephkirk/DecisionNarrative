@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { usePlay, type RunsApi } from "../../src/web/studio/view-models/run.ts";
+import { ApiError, StudioApi } from "../../src/web/studio/api.ts";
 import type { RunAction, RunEnvelope, RunView } from "../../src/web/studio/contracts.ts";
 
 function runView(over: Partial<RunView> = {}): RunView {
@@ -30,6 +31,25 @@ function fakeApi(over: Partial<RunsApi> = {}): RunsApi & { calls: string[] } {
   return Object.assign(api, { calls });
 }
 const action: RunAction = { kind: "wait" };
+
+test("reload and delete send only the expected revision", async () => {
+  const originalFetch = globalThis.fetch;
+  const requests: Array<{ method: string | undefined; body: unknown }> = [];
+  globalThis.fetch = (async (_input, init) => {
+    requests.push({ method: init?.method, body: JSON.parse(String(init?.body)) });
+    return Response.json({ ok: true });
+  }) as typeof fetch;
+  try {
+    await StudioApi.runs.reload("r1", 7);
+    await StudioApi.runs.remove("r1", 8);
+    expect(requests).toEqual([
+      { method: "POST", body: { expectedRevision: 7 } },
+      { method: "DELETE", body: { expectedRevision: 8 } },
+    ]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
 
 test("act_while_busy_is_ignored", async () => {
   let release!: () => void;
@@ -75,12 +95,26 @@ test("undo at step zero does nothing", async () => {
 });
 
 test("stale_envelope_sets_banner_and_reload_note", async () => {
-  const api = fakeApi({ view: async () => env({ stale: true }, { currentStep: 14 }) });
+  const api = fakeApi({ view: async () => env({ stale: true }, { currentStep: 2 }) });
   const play = usePlay(api);
   await play.open("r1");
   expect(play.state.envelope?.stale).toBe(true);
   await play.reload();
-  expect(play.state.reloadNote).toBe("Replayed 12 of 14 steps; diverged at step 13");
+  expect(play.state.reloadNote).toBe("Replayed 12 steps; diverged at step 13");
+});
+
+test("reload distinguishes an already-current run from a zero-step replay", async () => {
+  const api = fakeApi({ view: async () => env({ stale: true }), reload: async () => env() });
+  const play = usePlay(api);
+  await play.open("r1");
+  await play.reload();
+  expect(play.state.reloadNote).toBe("Run is already current");
+  const replay = usePlay(fakeApi({
+    reload: async () => ({ ...env(), replayed: 0, divergedAt: null }),
+  }));
+  await replay.open("r1");
+  await replay.reload();
+  expect(replay.state.reloadNote).toBe("Replayed 0 steps; no divergence");
 });
 
 test("error from api lands in state and clears busy", async () => {
@@ -90,6 +124,94 @@ test("error from api lands in state and clears busy", async () => {
   await play.act(action);
   expect(play.state.error).toBe("stale revision");
   expect(play.state.busy).toBe(false);
+});
+
+test("a conflict adopts the latest run so the next action uses its revision", async () => {
+  const seen: Array<{ rev: number; key: string }> = [];
+  let served = env();
+  const api = fakeApi({
+    view: async () => { api.calls.push("view"); return served; },
+    act: async (_id, _p, _a, rev, key) => {
+      seen.push({ rev, key });
+      if (rev !== served.revision) throw new ApiError("stale revision", 409);
+      return env({ revision: rev + 1 });
+    },
+  });
+  const play = usePlay(api);
+  await play.open("r1");
+  served = env({ revision: 4 });
+  await play.act(action);
+  expect(play.state.envelope?.revision).toBe(4);
+  expect(play.state.error).toBe("stale revision. The run changed elsewhere; showing its latest state.");
+  expect(api.calls.filter((c) => c === "view").length).toBe(2);
+  await play.act(action);
+  expect(play.state.error).toBeNull();
+  expect(play.state.envelope?.revision).toBe(5);
+  expect(seen.map((s) => s.rev)).toEqual([0, 4]);
+  expect(seen[0].key).not.toBe(seen[1].key);
+});
+
+test("a conflict on a changed project shows the stale run and asks for a reload", async () => {
+  let served = env();
+  const api = fakeApi({
+    view: async () => served,
+    rewind: async () => { throw new ApiError("run is stale; reload required", 409); },
+  });
+  const play = usePlay(api);
+  await play.open("r1");
+  served = env({ revision: 0, stale: true }, { currentStep: 2 });
+  await play.rewind(1);
+  expect(play.state.envelope?.stale).toBe(true);
+  expect(play.state.error).toBe("run is stale; reload required. The content changed; reload the run to continue.");
+});
+
+test("a stale reload adopts the latest run so the next reload can succeed", async () => {
+  let served = env({ stale: true });
+  const revisions: number[] = [];
+  const api = fakeApi({
+    view: async () => served,
+    reload: async (_id, rev) => {
+      revisions.push(rev);
+      if (rev !== served.revision) throw new ApiError("stale revision", 409);
+      return { ...env({ revision: rev + 1 }), replayed: 1, divergedAt: null };
+    },
+  });
+  const play = usePlay(api);
+  await play.open("r1");
+  served = env({ revision: 3, stale: true });
+  await play.reload();
+  expect(play.state.envelope?.revision).toBe(3);
+  await play.reload();
+  expect(revisions).toEqual([0, 3]);
+  expect(play.state.reloadNote).toBe("Replayed 1 steps; no divergence");
+});
+
+test("a retry after a network failure reuses its key and a new intent gets a new key", async () => {
+  const keys: string[] = [];
+  let offline = true;
+  const api = fakeApi({
+    act: async (_id, _p, _a, rev, key) => {
+      keys.push(key);
+      if (offline) throw new TypeError("Failed to fetch");
+      return env({ revision: rev + 1 });
+    },
+  });
+  const play = usePlay(api);
+  await play.open("r1");
+  await play.act(action);
+  expect(play.state.error).toBe("Failed to fetch");
+  await play.act(action);
+  offline = false;
+  await play.act(action);
+  expect(play.state.envelope?.revision).toBe(1);
+  await play.act(action);
+  expect(keys.length).toBe(4);
+  expect(new Set(keys.slice(0, 3)).size).toBe(1);
+  expect(keys[3]).not.toBe(keys[0]);
+  offline = true;
+  await play.act({ kind: "choose", nodeGuid: 7, outputPin: 0 });
+  await play.act(action);
+  expect(keys[5]).not.toBe(keys[4]);
 });
 
 test("toggleWhy loads near misses once opened; inspect tab loads inspect", async () => {
