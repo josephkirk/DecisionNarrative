@@ -86,3 +86,14 @@ Gates for the PR:
 - the measured before/after numbers in the PR description.
 
 No code comments; nothing deprecated kept.
+
+## As implemented
+
+PR #11 follows this plan with these differences:
+
+- **Schema v9, not v8 in place.** The runs table gained a `revision` column, so the store moved to schema version 9 instead of changing v8. Version 8 databases are rejected with an error that names the outdated runs schema and the `STORYLET_STUDIO_DB_PATH` workaround. The default files are `data/storylet_studio_v9.db` and `data/storylet_studio_v9_clean.db`.
+- **FFI safety contract.** It lives in `docs/design/chrono-decision-engine.md` (native ABI section), not in `include/storylet_engine.h`. `ffi.rs` keeps `#![allow(clippy::missing_safety_doc)]`.
+- **Shared test fixture.** The three test crates that imported `support/weirs_crossing.rs` directly under `#[allow(dead_code)]` (`explore.rs`, `ffi_v2.rs`, `weirs_crossing_fixture.rs`) now use `support/mod.rs` like the others. The one remaining `#![allow(dead_code)]` is at the top of `support/mod.rs`, because each test crate uses a different part of the fixture.
+- **Rewind keeps forward history.** Step 2 assumed a rewind is always followed by a fork. A rewind instead keeps the current branch's logs until the next action forks it, so the Architect can rewind forward to a step that still exists. Retry keys of the discarded steps move out of the live map and come back on a forward rewind. A key that already has a live receipt keeps it.
+- **Choose-path snapshot growth deferred.** As step 3 says, each snapshot still clones the graph instance, whose commit history grows by one commit per Choose. Wait runs stay flat; a 2,000-step Choose run grows about 23x from early to late. Sharing the histories between snapshots, or rebuilding the instance on rewind, is still open.
+- **Run list and delete.** `run.list` returns each run's stored `revision`, including runs that fail to load or replay, and delete compares that revision without a replay, so a broken run can be deleted through the HTTP API or MCP. The studio does not delete runs.
