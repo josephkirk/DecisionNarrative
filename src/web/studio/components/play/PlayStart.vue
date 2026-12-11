@@ -2,7 +2,7 @@
 import { computed, ref } from "vue";
 import type { RunStartInput, RunSummary } from "../../contracts.ts";
 import { studioState } from "../../state.ts";
-import { stepCountText } from "../../runModel.ts";
+import { runSummaryBadge, stepCountText } from "../../runModel.ts";
 
 const props = defineProps<{ recent: RunSummary[]; scenarios: Array<{ id: string; name?: string }>; busy: boolean }>();
 const emit = defineEmits<{ (e: "start", input: RunStartInput): void; (e: "coverage"): void }>();
@@ -17,6 +17,7 @@ const storylets = computed(() => {
   const q = search.value.trim().toLowerCase();
   return studioState.storylets.filter((s) => !q || s.title.toLowerCase().includes(q) || s.id.toLowerCase().includes(q));
 });
+const recentRows = computed(() => props.recent.map((run) => ({ run, badge: runSummaryBadge(run) })));
 const hasContent = computed(() => studioState.storylets.length > 0);
 const canStart = computed(() => hasContent.value && !props.busy && (mode.value === "beginning" || storyletId.value !== ""));
 
@@ -79,13 +80,12 @@ function submit() {
     <section v-if="recent.length" class="play-recent" aria-label="Recent runs">
       <h3 class="play-eyebrow">Recent runs</h3>
       <ul>
-        <li v-for="r in recent" :key="r.id">
+        <li v-for="{ run: r, badge } in recentRows" :key="r.id">
           <router-link :to="`/play/${r.id}`">
             <span class="play-recent__title">{{ r.title }}</span>
             <span class="play-recent__meta">{{ stepCountText(r.steps) }}</span>
             <span v-if="r.ending" class="badge play-ending-badge">Ending: {{ r.ending.title }}</span>
-            <span v-if="r.stale" class="badge play-stale-badge">Content changed</span>
-            <span v-if="r.error" class="badge play-stale-badge" :title="r.error">Cannot replay</span>
+            <span v-if="badge" class="badge play-stale-badge" :title="badge.detail ?? undefined">{{ badge.label }}</span>
           </router-link>
         </li>
       </ul>

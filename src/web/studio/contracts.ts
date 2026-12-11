@@ -348,7 +348,7 @@ export interface DecisionProvenance { policyId: string; policyVersion: string; m
 export type RunReloadResult = RunEnvelope | (RunEnvelope & { replayed: number; divergedAt: number | null });
 
 export interface RunSummary {
-  id: string; title: string; steps: number; ending: StoryletRef | null; stale: boolean; updatedAt: number; error?: string;
+  id: string; revision: number; title: string; steps: number; ending: StoryletRef | null; stale: boolean; updatedAt: number; error?: string;
 }
 
 export interface NearMiss { storylet: StoryletRef; reason: string }

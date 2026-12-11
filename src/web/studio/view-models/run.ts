@@ -1,7 +1,7 @@
 import { reactive } from "vue";
-import { StudioApi, type RunsApi } from "../api.ts";
+import { ApiError, StudioApi, type RunsApi } from "../api.ts";
 import type {
-  InspectView, NearMiss, RunAction, RunEnvelope, RunEventView, RunStartInput,
+  InspectView, NearMiss, RunAction, RunEnvelope, RunEventView, RunReloadResult, RunStartInput,
 } from "../contracts.ts";
 import { choiceForKey, hasClock, humanParticipants, moveForKey } from "../runModel.ts";
 
@@ -32,6 +32,7 @@ export function usePlay(api: RunsApi = StudioApi.runs) {
     inspect: null, causal: null, whyOpen: false, nearMisses: [], busy: false, error: null, reloadNote: null,
   });
   let awaitingMove = false;
+  let pending: { intent: string; key: string } | null = null;
 
   async function guarded(op: () => Promise<void>): Promise<void> {
     if (state.busy) return;
@@ -80,22 +81,53 @@ export function usePlay(api: RunsApi = StudioApi.runs) {
     });
   }
 
+  function keyFor(intent: string): string {
+    if (pending?.intent !== intent) pending = { intent, key: crypto.randomUUID() };
+    return pending.key;
+  }
+
+  async function resync(id: string, error: ApiError): Promise<Error> {
+    try {
+      await adopt(await api.view(id, state.activeParticipant));
+    } catch {
+      return error;
+    }
+    const next = state.envelope?.stale
+      ? "The content changed; reload the run to continue."
+      : "The run changed elsewhere; showing its latest state.";
+    return new ApiError(`${error.message}. ${next}`, error.status, error.issues);
+  }
+
+  async function mutate(id: string, intent: string, send: (key: string) => Promise<RunEnvelope>): Promise<void> {
+    await guarded(async () => {
+      let envelope: RunEnvelope;
+      try {
+        envelope = await send(keyFor(intent));
+      } catch (e) {
+        if (!(e instanceof ApiError)) throw e;
+        pending = null;
+        throw e.status === 409 ? await resync(id, e) : e;
+      }
+      pending = null;
+      await adopt(envelope);
+    });
+  }
+
   async function act(action: RunAction): Promise<void> {
     const id = state.runId;
     if (!id) return;
-    const key = crypto.randomUUID();
-    await guarded(async () => {
-      await adopt(await api.act(id, state.activeParticipant, action, currentRevision(), key));
-    });
+    const participant = state.activeParticipant;
+    const revision = currentRevision();
+    const intent = JSON.stringify(["act", id, participant, action, revision]);
+    await mutate(id, intent, (key) => api.act(id, participant, action, revision, key));
   }
 
   async function rewind(step: number): Promise<void> {
     const id = state.runId;
     if (!id) return;
-    const key = crypto.randomUUID();
-    await guarded(async () => {
-      await adopt(await api.rewind(id, step, currentRevision(), key));
-    });
+    const revision = currentRevision();
+    const intent = JSON.stringify(["rewind", id, step, revision]);
+    await mutate(id, intent, (key) => api.rewind(id, step, revision, key));
   }
 
   async function undo(): Promise<void> {
@@ -107,7 +139,12 @@ export function usePlay(api: RunsApi = StudioApi.runs) {
     const id = state.runId;
     if (!id) return;
     await guarded(async () => {
-      const result = await api.reload(id, currentRevision());
+      let result: RunReloadResult;
+      try {
+        result = await api.reload(id, currentRevision());
+      } catch (e) {
+        throw e instanceof ApiError && e.status === 409 ? await resync(id, e) : e;
+      }
       state.reloadNote = !("replayed" in result)
         ? "Run is already current"
         : result.divergedAt === null

@@ -1,4 +1,4 @@
-import type { ChangeView, ChronicleRowView, KnowKind, KnowRowView, MoveBlock, NearMiss, ParticipantView, RunAction, RunEventView, RunStep, RunView, StoryletRef } from "./contracts.ts";
+import type { ChangeView, ChronicleRowView, KnowKind, KnowRowView, MoveBlock, NearMiss, ParticipantView, RunAction, RunEventView, RunStep, RunSummary, RunView, StoryletRef } from "./contracts.ts";
 
 export function choiceForKey(view: RunView, key: string): RunAction | null {
   if (!/^[1-9]$/.test(key)) return null;
@@ -90,6 +90,11 @@ export function editLink(ref: StoryletRef): string | null {
 
 export function stepCountText(n: number): string {
   return `${n} ${n === 1 ? "step" : "steps"}`;
+}
+
+export function runSummaryBadge(run: RunSummary): { label: string; detail: string | null } | null {
+  if (run.error) return { label: "Cannot replay", detail: run.error };
+  return run.stale ? { label: "Content changed", detail: null } : null;
 }
 
 const KIND_LABELS: Record<KnowKind, string> = {
